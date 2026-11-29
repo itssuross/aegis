@@ -16,6 +16,8 @@ const SYS_WAITPID: u64 = 204;
 const SYS_UPTIME_MS: u64 = 205;
 const SYS_UNLINK: u64 = 206;
 const SYS_FSINFO: u64 = 207;
+const SYS_DUP2: u64 = 208;
+const SYS_GETRANDOM: u64 = 209;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -25,6 +27,12 @@ const O_APPEND: usize = 0x400;
 
 const STDIN: usize = 0;
 const STDOUT: usize = 1;
+const STDERR: usize = 2;
+const NEXT_INPUT: usize = 12;
+const WORKER_COMMAND: usize = 13;
+const SAVED_STDIN: usize = 14;
+const SAVED_STDOUT: usize = 15;
+const MAX_PIPELINE_STAGES: usize = 15;
 const LINE_BUF_LEN: usize = 128;
 
 // SAFETY: Callers must supply arguments and valid buffers for the selected syscall.
@@ -74,6 +82,16 @@ fn sys_close(fd: usize) -> i64 {
     unsafe { syscall(SYS_CLOSE, fd, 0, 0) }
 }
 
+fn sys_dup2(oldfd: usize, newfd: usize) -> i64 {
+    // SAFETY: The kernel validates both descriptor numbers.
+    unsafe { syscall(SYS_DUP2, oldfd, newfd, 0) }
+}
+
+fn sys_getrandom(buf: &mut [u8]) -> i64 {
+    // SAFETY: The slice is writable for the full requested length.
+    unsafe { syscall(SYS_GETRANDOM, buf.as_mut_ptr() as usize, buf.len(), 0) }
+}
+
 fn sys_pipe(pair: &mut [u32; 2]) -> i64 {
     // SAFETY: The syscall writes two u32 descriptors into this writable array.
     unsafe { syscall(SYS_PIPE, pair.as_mut_ptr() as usize, 0, 0) }
@@ -117,30 +135,58 @@ fn write_all(fd: usize, mut buf: &[u8]) -> Result<(), fmt::Error> {
     Ok(())
 }
 
-struct Stdout;
+struct Output(usize);
 
-impl Write for Stdout {
+impl Write for Output {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        write_all(STDOUT, text.as_bytes())
+        write_all(self.0, text.as_bytes())
     }
 }
 
 fn print(text: &str) {
-    let _ = Stdout.write_str(text);
+    let _ = Output(STDOUT).write_str(text);
 }
 
-fn cat(path: &str) {
-    if path.is_empty() {
-        print("usage: cat <file>\n");
-        return;
+struct Fd(usize);
+
+impl Fd {
+    fn duplicate(fd: usize, target: usize) -> Result<Self, &'static str> {
+        if sys_dup2(fd, target) < 0 {
+            return Err("could not duplicate descriptor");
+        }
+        Ok(Self(target))
     }
 
-    let fd = sys_open(path, O_RDONLY);
-    if fd < 0 {
-        let _ = writeln!(Stdout, "cat: cannot open {path} ({fd})");
-        return;
+    fn move_to(self, target: usize) -> Result<(), &'static str> {
+        if sys_dup2(self.0, target) < 0 {
+            return Err("could not duplicate descriptor");
+        }
+        Ok(())
     }
-    let fd = fd as usize;
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        let _ = sys_close(self.0);
+    }
+}
+
+fn cat(path: &str, has_input: bool, interactive: bool) {
+    let file = if path.is_empty() {
+        if !has_input {
+            let _ = Output(STDERR).write_str("usage: cat <file>\n");
+            return;
+        }
+        None
+    } else {
+        let fd = sys_open(path, O_RDONLY);
+        if fd < 0 {
+            let _ = writeln!(Output(STDERR), "cat: cannot open {path} ({fd})");
+            return;
+        }
+        Some(Fd(fd as usize))
+    };
+    let fd = file.as_ref().map_or(STDIN, |file| file.0);
     let mut buf = [0; 256];
     let mut last = None;
     loop {
@@ -148,14 +194,17 @@ fn cat(path: &str) {
         if count == 0 {
             break;
         }
-        if count < 0 || write_all(STDOUT, &buf[..count as usize]).is_err() {
-            print("cat: I/O failed\n");
+        if count < 0 || count as usize > buf.len() {
+            let _ = Output(STDERR).write_str("cat: read failed\n");
+            return;
+        }
+        if write_all(STDOUT, &buf[..count as usize]).is_err() {
+            let _ = Output(STDERR).write_str("cat: write failed\n");
             break;
         }
         last = Some(buf[count as usize - 1]);
     }
-    let _ = sys_close(fd);
-    if last.is_some_and(|byte| byte != b'\n') {
+    if interactive && last.is_some_and(|byte| byte != b'\n') {
         print("\n");
     }
 }
@@ -169,7 +218,7 @@ fn fsinfo() {
         return;
     }
     let _ = writeln!(
-        Stdout,
+        Output(STDOUT),
         "AegisFS: {total} sectors ({used} used, {free} free), {active}/{max} files"
     );
 }
@@ -177,30 +226,69 @@ fn fsinfo() {
 fn write_file(command: &str, path: &str, flags: usize, text: &str) {
     let fd = sys_open(path, O_WRONLY | O_CREAT | flags);
     if fd < 0 {
-        let _ = writeln!(Stdout, "{command}: cannot open {path} ({fd})");
+        let _ = writeln!(Output(STDERR), "{command}: cannot open {path} ({fd})");
         return;
     }
     let fd = fd as usize;
     let wrote = write_all(fd, text.as_bytes());
     let closed = sys_close(fd);
     if wrote.is_err() || closed < 0 {
-        let _ = writeln!(Stdout, "{command}: I/O failed");
+        let _ = writeln!(Output(STDERR), "{command}: I/O failed");
     }
 }
 
-fn run(path: &str) {
-    if path.is_empty() {
-        print("usage: run <file>\n");
-        return;
-    }
+struct Child {
+    pid: usize,
+    report_exit: bool,
+}
 
+fn spawn(path: &str, report_exit: bool) -> Option<Child> {
     let pid = sys_spawn(path);
     if pid < 0 {
-        let _ = writeln!(Stdout, "run: cannot spawn {path} ({pid})");
+        let _ = writeln!(Output(STDERR), "run: cannot spawn {path} ({pid})");
+        return None;
+    }
+    Some(Child {
+        pid: pid as usize,
+        report_exit,
+    })
+}
+
+impl Child {
+    fn wait(self, output: usize) -> i32 {
+        let code = sys_waitpid(self.pid);
+        if self.report_exit {
+            let _ = writeln!(Output(output), "[sh] exited with code {code}");
+        } else if code != 0 {
+            let _ = writeln!(Output(STDERR), "[sh] process exited with code {code}");
+        }
+        code as i32
+    }
+}
+
+fn rand(arg: &str) {
+    let count = if arg.is_empty() {
+        Some(4)
+    } else {
+        arg.trim_end().parse::<usize>().ok().map(|n| n.clamp(1, 16))
+    };
+    let Some(count) = count else {
+        let _ = Output(STDERR).write_str("usage: rand [N]\n");
+        return;
+    };
+    let mut bytes = [0; 16 * size_of::<u64>()];
+    let bytes = &mut bytes[..count * size_of::<u64>()];
+    let result = sys_getrandom(bytes);
+    if result != bytes.len() as i64 {
+        let _ = writeln!(Output(STDERR), "rand: getrandom failed ({result})");
         return;
     }
-    let code = sys_waitpid(pid as usize);
-    let _ = writeln!(Stdout, "[sh] exited with code {code}");
+    for word in bytes.chunks_exact(size_of::<u64>()) {
+        let value = u64::from_le_bytes(word.try_into().unwrap());
+        if writeln!(Output(STDOUT), "0x{value:016x}").is_err() {
+            break;
+        }
+    }
 }
 
 fn pipe_matches(read_fd: usize, mut expected: &[u8]) -> bool {
@@ -241,7 +329,7 @@ fn pipetest() {
     }
 }
 
-fn execute(line: &str) {
+fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child> {
     let line = line.trim_start();
     let end = line.find(char::is_whitespace).unwrap_or(line.len());
     let (command, rest) = line.split_at(end);
@@ -252,7 +340,8 @@ fn execute(line: &str) {
         "help" => print(concat!(
             "help\necho <text>\nfsinfo\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
-            "uptime\nrun <file>\npipetest\nexit [code]\n",
+            "uptime\nrand [N]\nrun <file>\npipetest\nexit [code]\n",
+            "<file.elf>\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
         )),
         "echo" => {
             print(arg);
@@ -260,17 +349,17 @@ fn execute(line: &str) {
         }
         "fsinfo" if arg.is_empty() => fsinfo(),
         "fsinfo" => print("usage: fsinfo\n"),
-        "cat" => cat(arg.trim_end()),
+        "cat" => cat(arg.trim_end(), has_input, interactive),
         "touch" | "rm" => {
             let path = arg.trim_end();
             if path.is_empty() || path.contains(char::is_whitespace) {
-                let _ = writeln!(Stdout, "usage: {command} <file>");
+                let _ = writeln!(Output(STDERR), "usage: {command} <file>");
             } else if command == "touch" {
                 write_file(command, path, 0, "");
             } else {
                 let result = sys_unlink(path);
                 if result < 0 {
-                    let _ = writeln!(Stdout, "rm: cannot remove {path} ({result})");
+                    let _ = writeln!(Output(STDERR), "rm: cannot remove {path} ({result})");
                 }
             }
         }
@@ -279,25 +368,254 @@ fn execute(line: &str) {
                 let flags = if command == "write" { O_TRUNC } else { O_APPEND };
                 write_file(command, path, flags, text.trim_start());
             } else {
-                let _ = writeln!(Stdout, "usage: {command} <file> <text>");
+                let _ = writeln!(Output(STDERR), "usage: {command} <file> <text>");
             }
         }
         "uptime" => {
-            let _ = writeln!(Stdout, "uptime: {} ms", sys_uptime_ms());
+            let _ = writeln!(Output(STDOUT), "uptime: {} ms", sys_uptime_ms());
         }
-        "run" => run(arg.trim_end()),
+        "rand" => rand(arg),
+        "run" if arg.is_empty() => print("usage: run <file>\n"),
+        "run" => return spawn(arg.trim_end(), true),
         "pipetest" => pipetest(),
         "exit" if arg.is_empty() => sys_exit(0),
         "exit" => match arg.trim_end().parse() {
             Ok(code) => sys_exit(code),
             Err(_) => print("usage: exit [code]\n"),
         },
-        _ => print("unknown command (type 'help')\n"),
+        _ if command.ends_with(".elf") && arg.is_empty() => return spawn(command, false),
+        _ => {
+            let _ = Output(STDERR).write_str("unknown command (type 'help')\n");
+        }
     }
+    None
+}
+
+struct Stage<'a> {
+    command: &'a str,
+    input: Option<&'a str>,
+    output: Option<(&'a str, usize)>,
+}
+
+impl<'a> Stage<'a> {
+    fn parse(line: &'a str) -> Result<Self, &'static str> {
+        let (command, mut redirects) = line.split_at(line.find(['<', '>']).unwrap_or(line.len()));
+        let mut stage = Self {
+            command: command.trim(),
+            input: None,
+            output: None,
+        };
+        if stage.command.is_empty() {
+            return Err("missing command");
+        }
+        while !redirects.is_empty() {
+            let (op, rest) = if let Some(rest) = redirects.strip_prefix(">>") {
+                (">>", rest)
+            } else {
+                redirects.split_at(1)
+            };
+            let (path, next) = rest.split_at(rest.find(['<', '>']).unwrap_or(rest.len()));
+            let path = path.trim();
+            if path.is_empty() || path.contains(char::is_whitespace) {
+                return Err("redirection requires one file name");
+            }
+            match op {
+                "<" if stage.input.is_none() => stage.input = Some(path),
+                ">" | ">>" if stage.output.is_none() => {
+                    let mode = if op == ">>" { O_APPEND } else { O_TRUNC };
+                    stage.output = Some((path, O_WRONLY | O_CREAT | mode));
+                }
+                _ => return Err("duplicate redirection"),
+            }
+            redirects = next;
+        }
+        Ok(stage)
+    }
+
+    fn redirect(&self) -> Result<(), &'static str> {
+        if let Some(path) = self.input {
+            redirect_file(path, O_RDONLY, STDIN)?;
+        }
+        if let Some((path, flags)) = self.output {
+            redirect_file(path, flags, STDOUT)?;
+        }
+        Ok(())
+    }
+}
+
+fn redirect_file(path: &str, flags: usize, target: usize) -> Result<(), &'static str> {
+    let fd = sys_open(path, flags);
+    if fd < 0 {
+        let _ = writeln!(Output(STDERR), "[sh] cannot open {path} ({fd})");
+        return Err("redirection failed");
+    }
+    Fd(fd as usize).move_to(target)
+}
+
+struct SavedStdio {
+    input: Fd,
+    output: Fd,
+}
+
+impl SavedStdio {
+    fn save() -> Result<Self, &'static str> {
+        Ok(Self {
+            input: Fd::duplicate(STDIN, SAVED_STDIN)?,
+            output: Fd::duplicate(STDOUT, SAVED_STDOUT)?,
+        })
+    }
+
+    fn restore(&self) {
+        let _ = sys_dup2(self.input.0, STDIN);
+        let _ = sys_dup2(self.output.0, STDOUT);
+    }
+}
+
+fn new_pipe() -> Result<(Fd, Fd), &'static str> {
+    let mut pair = [0; 2];
+    if sys_pipe(&mut pair) < 0 {
+        return Err("could not create pipe");
+    }
+    Ok((Fd(pair[0] as usize), Fd(pair[1] as usize)))
+}
+
+fn launch_stage(
+    stage: Stage<'_>,
+    input: Option<Fd>,
+    has_next: bool,
+) -> Result<(usize, Option<Fd>), &'static str> {
+    let has_input = input.is_some() || stage.input.is_some();
+    if let Some(reader) = input {
+        reader.move_to(STDIN)?;
+    }
+    let mut next = None;
+    if has_next {
+        let (reader, writer) = new_pipe()?;
+        next = Some(Fd::duplicate(reader.0, NEXT_INPUT)?);
+        drop(reader);
+        writer.move_to(STDOUT)?;
+    }
+    stage.redirect()?;
+
+    let (reader, writer) = new_pipe()?;
+    let command = Fd::duplicate(reader.0, WORKER_COMMAND)?;
+    drop(reader);
+    write_all(writer.0, &[u8::from(has_input)]).map_err(|_| "could not send stage input flag")?;
+    write_all(writer.0, stage.command.as_bytes()).map_err(|_| "could not send stage command")?;
+    drop(writer);
+    let pid = sys_spawn("sh.elf");
+    drop(command);
+    if pid < 0 {
+        let _ = writeln!(Output(STDERR), "[sh] cannot start pipeline stage ({pid})");
+        return Err("pipeline launch failed");
+    }
+    Ok((pid as usize, next))
+}
+
+fn run_pipeline(line: &str, saved: &SavedStdio) {
+    let mut stages = line.split('|').peekable();
+    let mut pids = [0; MAX_PIPELINE_STAGES];
+    let mut count = 0;
+    let mut input = None;
+    while let Some(stage) = stages.next() {
+        let result = Stage::parse(stage)
+            .and_then(|stage| launch_stage(stage, input.take(), stages.peek().is_some()));
+        saved.restore();
+        match result {
+            Ok((pid, next)) => {
+                pids[count] = pid;
+                count += 1;
+                input = next;
+            }
+            Err(error) => {
+                let _ = writeln!(Output(STDERR), "[sh] {error}");
+                break;
+            }
+        }
+    }
+    drop(input);
+    for &pid in &pids[..count] {
+        let _ = sys_waitpid(pid);
+    }
+}
+
+fn execute(line: &str) {
+    if line.trim().is_empty() {
+        return;
+    }
+    let mut count = 0;
+    for stage in line.split('|') {
+        if let Err(error) = Stage::parse(stage) {
+            let _ = writeln!(Output(STDERR), "[sh] {error}");
+            return;
+        }
+        count += 1;
+    }
+    if count > MAX_PIPELINE_STAGES {
+        let _ = writeln!(Output(STDERR), "[sh] too many pipeline stages");
+        return;
+    }
+    if !line.contains(['|', '<', '>']) {
+        if let Some(child) = execute_stage(line.trim_start(), false, true) {
+            child.wait(STDOUT);
+        }
+        return;
+    }
+    let saved = match SavedStdio::save() {
+        Ok(saved) => saved,
+        Err(error) => {
+            let _ = writeln!(Output(STDERR), "[sh] {error}");
+            return;
+        }
+    };
+    if count > 1 {
+        run_pipeline(line, &saved);
+    } else {
+        let stage = Stage::parse(line).unwrap();
+        let child = match stage.redirect() {
+            Ok(()) => execute_stage(stage.command, stage.input.is_some(), false),
+            Err(error) => {
+                let _ = writeln!(Output(STDERR), "[sh] {error}");
+                None
+            }
+        };
+        saved.restore();
+        drop(saved);
+        if let Some(child) = child {
+            child.wait(STDERR);
+        }
+    }
+}
+
+fn run_worker() {
+    let mut flag = [0];
+    let read = sys_read(WORKER_COMMAND, &mut flag);
+    if read == -9 {
+        return;
+    }
+    for fd in [NEXT_INPUT, SAVED_STDIN, SAVED_STDOUT] {
+        let _ = sys_close(fd);
+    }
+    let mut command = [0; LINE_BUF_LEN];
+    let len = sys_read(WORKER_COMMAND, &mut command);
+    let _ = sys_close(WORKER_COMMAND);
+    if read != 1 || len <= 0 || len as usize > command.len() {
+        sys_exit(1);
+    }
+    let Ok(command) = core::str::from_utf8(&command[..len as usize]) else {
+        sys_exit(1);
+    };
+    if let Some(child) = execute_stage(command, flag[0] != 0, false) {
+        let _ = sys_close(STDIN);
+        let _ = sys_close(STDOUT);
+        sys_exit(child.wait(STDERR));
+    }
+    sys_exit(0);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    run_worker();
     print("Aegis EL0 shell (sh.elf) — type 'help'\n");
     print("sh> ");
 
