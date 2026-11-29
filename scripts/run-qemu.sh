@@ -1,14 +1,24 @@
 #!/usr/bin/env sh
 set -e
 
+programs="hello sh wc echo cat ls"
+files="readme.txt motd.txt hello.elf sh.elf wc.elf echo.elf cat.elf ls.elf"
+
 if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
     [ user/hello.rs -nt disk.img ] || [ user/sh.rs -nt disk.img ] ||
-    [ user/wc.rs -nt disk.img ] ||
+    [ user/wc.rs -nt disk.img ] || [ user/echo.rs -nt disk.img ] ||
+    [ user/cat.rs -nt disk.img ] || [ user/ls.rs -nt disk.img ] ||
     [ "$(dd if=disk.img bs=8 count=1 2>/dev/null)" != AEGISFS1 ]; then
     tmpdir=$(mktemp -d ./.aegis-disk.XXXXXX)
-    trap 'rm -f "$tmpdir/readme.txt" "$tmpdir/motd.txt" "$tmpdir/hello.elf" "$tmpdir/sh.elf" "$tmpdir/wc.elf" "$tmpdir/disk.img"; rmdir "$tmpdir"' 0
+    cleanup_disk_build() {
+        for file in $files disk.img; do
+            rm -f "$tmpdir/$file"
+        done
+        rmdir "$tmpdir"
+    }
+    trap cleanup_disk_build 0
 
-    for program in hello sh wc; do
+    for program in $programs; do
         rustc --edition 2024 --target aarch64-unknown-none -C opt-level=s -C panic=abort -C strip=symbols -C link-arg=--nmagic -C link-arg=-Ttext=0x00400000 -C link-arg=-e_start -D warnings -o "$tmpdir/$program.elf" "user/$program.rs"
     done
     printf '%s\n' 'Use touch, write, append, and rm to manage files in AegisFS.' > "$tmpdir/readme.txt"
@@ -32,7 +42,7 @@ if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
 
     entry_offset=512
     start_sector=5
-    for file in readme.txt motd.txt hello.elf sh.elf wc.elf; do
+    for file in $files; do
         size=$(wc -c < "$tmpdir/$file")
         capacity=$(((size + 4095) / 4096 * 8))
         if [ "$capacity" -eq 0 ]; then
@@ -56,8 +66,7 @@ if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
     done
 
     mv "$image" disk.img
-    rm "$tmpdir/readme.txt" "$tmpdir/motd.txt" "$tmpdir/hello.elf" "$tmpdir/sh.elf" "$tmpdir/wc.elf"
-    rmdir "$tmpdir"
+    cleanup_disk_build
     trap - 0
 fi
 exec qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M -nographic -serial mon:stdio -global virtio-mmio.force-legacy=false -drive file=disk.img,if=none,format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device -kernel "$@"
