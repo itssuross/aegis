@@ -1,5 +1,7 @@
 use core::arch::{asm, naked_asm};
 
+use crate::user::{E2BIG, MAX_ARG_PAYLOAD, MAX_ARGS};
+
 const EC_SVC_AARCH64: u64 = 0x15;
 const EC_BRK_AARCH64: u64 = 0x3C;
 
@@ -19,6 +21,8 @@ const SYS_UNLINK: u64 = 206;
 const SYS_FSINFO: u64 = 207; // x0 points to five u32 filesystem counters.
 const SYS_DUP2: u64 = 208;
 const SYS_GETRANDOM: u64 = 209;
+const SYS_KILL: u64 = 210;
+const SYS_READDIR: u64 = 211;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -155,10 +159,69 @@ fn with_user_path(ptr: usize, len: usize, op: impl FnOnce(&str) -> i64) -> i64 {
     }
 }
 
+fn spawn_with_user_args(path: &str, argv: usize, argc: usize) -> i64 {
+    if argv == 0 || argc == 0 {
+        return crate::user::sys_spawn(path);
+    }
+    if argc > MAX_ARGS {
+        return E2BIG;
+    }
+    let pair_size = size_of::<[usize; 2]>();
+    if !user_ptr_readable(argv, argc * pair_size) {
+        return EFAULT;
+    }
+
+    let mut args = [""; MAX_ARGS];
+    let mut payload = (argc + 1) * size_of::<usize>();
+    for (index, arg) in args[..argc].iter_mut().enumerate() {
+        // SAFETY: The entire user array of (pointer, length) pairs is readable.
+        let [ptr, len] =
+            unsafe { ((argv + index * pair_size) as *const [usize; 2]).read_unaligned() };
+        payload = payload.saturating_add(len).saturating_add(1);
+        if payload > MAX_ARG_PAYLOAD {
+            return E2BIG;
+        }
+        if !user_ptr_readable(ptr, len) {
+            return EFAULT;
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: The running process owns the validated readable pages for the call.
+            unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }
+        };
+        let Ok(value) = core::str::from_utf8(bytes) else {
+            return EINVAL;
+        };
+        *arg = value;
+    }
+    crate::user::sys_spawn_with_args(path, &args[..argc])
+}
+
+fn readdir_to_user(index: usize, name_ptr: usize, name_cap: usize, size_ptr: usize) -> i64 {
+    if !user_ptr_writable(name_ptr, name_cap) || !user_ptr_writable(size_ptr, size_of::<usize>()) {
+        return EFAULT;
+    }
+    let mut name = [0; crate::fd::FILE_NAME_SIZE];
+    let mut size = 0;
+    let cap = name_cap.min(name.len());
+    let len = crate::user::sys_readdir(index, &mut name[..cap], &mut size);
+    if len > 0 {
+        // SAFETY: The returned name fits in the validated destination, which cannot overlap
+        // the kernel stack. The user size destination is writable for a full usize.
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), name_ptr as *mut u8, len as usize);
+            (size_ptr as *mut usize).write_unaligned(size);
+        }
+    }
+    len
+}
+
 fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
     let x0 = frame.regs[0] as usize;
     let x1 = frame.regs[1] as usize;
     let x2 = frame.regs[2] as usize;
+    let x3 = frame.regs[3] as usize;
     match frame.regs[8] {
         SYS_READ => {
             let len = x2.min(crate::platform::PAGE_SIZE);
@@ -232,8 +295,10 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
                 Err(errno) => errno,
             }
         }
-        SYS_SPAWN => with_user_path(x0, x1, crate::user::sys_spawn),
+        SYS_SPAWN => with_user_path(x0, x1, |path| spawn_with_user_args(path, x2, x3)),
         SYS_WAITPID => crate::user::sys_waitpid(x0),
+        SYS_KILL => crate::user::sys_kill(x0, x1),
+        SYS_READDIR => readdir_to_user(x0, x1, x2, x3),
         SYS_UPTIME_MS => crate::timer::uptime_ms() as i64,
         SYS_EXIT => crate::user::exit_to_el1(x0 as i32),
         SYS_SCHED_YIELD => {
@@ -295,11 +360,13 @@ pub extern "C" fn handle_sync_exception(frame: &mut TrapFrame) {
 }
 
 extern "C" fn dispatch_el0_sync(frame: &mut El0TrapFrame) {
+    crate::user::terminate_if_signaled();
     let esr = read_esr_el1();
     let ec = (esr >> 26) & 0x3F;
 
     if ec == EC_SVC_AARCH64 {
         frame.regs[0] = dispatch_syscall(frame) as u64;
+        crate::user::terminate_if_signaled();
         return;
     }
 
@@ -381,6 +448,11 @@ pub extern "C" fn irq_entry(_frame: &mut TrapFrame) {
 }
 
 extern "C" fn handle_irq_exception(_frame: &mut TrapFrame) {
+    let spsr: u64;
+    // SAFETY: IRQ entry saved SPSR_EL1 and no context switch has occurred in this handler.
+    unsafe {
+        asm!("mrs {}, spsr_el1", out(reg) spsr, options(nomem, nostack, preserves_flags));
+    }
     let iar = crate::gic::acknowledge();
     let irq_id = iar & 0x3FF;
 
@@ -392,6 +464,9 @@ extern "C" fn handle_irq_exception(_frame: &mut TrapFrame) {
         }
         0..=1019 => crate::gic::end_of_interrupt(iar),
         _ => {}
+    }
+    if (spsr & 0x1F) == 0 {
+        crate::user::terminate_if_signaled();
     }
 }
 
