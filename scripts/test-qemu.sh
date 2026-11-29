@@ -53,6 +53,29 @@ assert_line() {
     tr -d '\r' < "$log" | grep -Fxq "$1" || fail "expected line missing: $1"
 }
 
+command_output() {
+    awk -v command="$1" '
+        { sub(/\r$/, "") }
+        capture && /^(aegis|sh)> / { exit }
+        capture { print }
+        $0 == command { capture = 1 }
+    ' "$log"
+}
+
+assert_command_output() {
+    output=$(command_output "$1")
+    [ "$output" = "$2" ] || fail "unexpected output for $1: $output"
+}
+
+assert_rand_output() {
+    if ! command_output "$1" | awk '
+        length($0) != 18 || $0 !~ /^0x[0-9a-f]+$/ { bad = 1 }
+        END { exit (bad || NR != 2) }
+    '; then
+        fail "expected two 64-bit hex words after $1"
+    fi
+}
+
 wait_for_log() {
     ticks=0
     while [ "$ticks" -lt 150 ]; do
@@ -86,7 +109,7 @@ boot_two() {
     run_command "rm persist.txt"
     run_command "ls"
 
-    for cmd in "info" "meminfo" "cpuinfo" "ps" "blkinfo" "cat motd.txt" "exec hello.elf"; do
+    for cmd in "info" "meminfo" "cpuinfo" "ps" "blkinfo" "rand 2" "cat motd.txt" "exec hello.elf"; do
         run_command "$cmd"
     done
 
@@ -119,6 +142,22 @@ boot_two() {
         "uptime" \
         "run hello.elf" \
         "pipetest" \
+        "rand 2" \
+        "echo one two three | wc.elf" \
+        "cat motd.txt | wc.elf > wc.out" \
+        "cat wc.out" \
+        "rm wc.out" \
+        "wc.elf < motd.txt" \
+        "echo first > pipe_redir.txt" \
+        "echo second >> pipe_redir.txt" \
+        "cat pipe_redir.txt" \
+        "rm pipe_redir.txt" \
+        "rand 16 > stream.txt" \
+        "rand 16 >> stream.txt" \
+        "rand 16 >> stream.txt" \
+        "rand 16 >> stream.txt" \
+        "cat stream.txt | cat | wc.elf" \
+        "rm stream.txt" \
         "exit"
     do
         wait_for_log "sh> " "$shell_prompt"
@@ -175,6 +214,7 @@ run_boot() {
     feeder_pid=""
 
     assert_contains "[fs] mounted AegisFS"
+    assert_contains "[rng] virtio-rng initialized"
     assert_contains "Halting via PSCI..."
     if grep -Fq "warning:" "$log"; then
         fail "unexpected warning"
@@ -200,13 +240,14 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-assert_line "Aegis v0.7.0 (aarch64-unknown-none)"
+assert_line "Aegis v0.8.0 (aarch64-unknown-none)"
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
 assert_contains "0 frames leaked"
 assert_contains "managed   :"
 assert_contains "online: 4/4"
 assert_contains "sectors  : 512 (512 B each)"
+assert_rand_output "aegis> rand 2"
 assert_contains "Welcome to Aegis"
 assert_contains "[exec] exited with code 0"
 assert_contains "[exec-stress] completed 4/4 processes (ok=4, err=0)"
@@ -235,12 +276,12 @@ assert_shell_line() {
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
 for command in "help" "echo <text>" "fsinfo" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
-    "uptime" "run <file>" "pipetest" "exit [code]"; do
+    "uptime" "rand [N]" "run <file>" "pipetest" "exit [code]" "cmd1 | cmd2"; do
     assert_shell_line "$command"
 done
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 5/32 files$'; then
+if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 6/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -256,6 +297,18 @@ assert_shell_line "Hello from EL0 userspace!"
 assert_shell_line "[sh] exited with code 0"
 assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
+assert_rand_output "sh> rand 2"
+assert_command_output "sh> echo one two three | wc.elf" "1 3 14"
+assert_command_output "sh> cat motd.txt | wc.elf > wc.out" ""
+assert_command_output "sh> cat wc.out" "1 3 18"
+assert_command_output "sh> rm wc.out" ""
+assert_command_output "sh> wc.elf < motd.txt" "1 3 18"
+assert_command_output "sh> echo first > pipe_redir.txt" ""
+assert_command_output "sh> echo second >> pipe_redir.txt" ""
+assert_command_output "sh> cat pipe_redir.txt" "first
+second"
+assert_command_output "sh> rm pipe_redir.txt" ""
+assert_command_output "sh> cat stream.txt | cat | wc.elf" "64 64 1216"
 
 post_shell_meminfo=$(awk '
     /^Aegis EL0 shell/ { saw_shell = 1 }
@@ -274,4 +327,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: AegisFS writes, reboot persistence, deletion, and QEMU higher-half, SMP, PMM, and EL0 checks"
+echo "PASS: AegisFS persistence, higher-half SMP and PMM, VirtIO-RNG, and EL0 pipelines and redirection"
