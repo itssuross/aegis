@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::arch::{asm, naked_asm};
+use core::arch::asm;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use crate::fd::{
@@ -29,10 +29,16 @@ const USER_STACK_BASE: usize = 0x007F_F000;
 const USER_STACK_TOP: usize = 0x0080_0000;
 const MAX_PROCS: usize = 16;
 const EXIT_HISTORY_LEN: usize = 32;
+pub(crate) const MAX_ARGS: usize = 16;
+pub(crate) const MAX_ARG_PAYLOAD: usize = 1024;
+const SIGINT: usize = 2;
+const SIGKILL: usize = 9;
 
 const ENOENT: i64 = -2;
 const ESRCH: i64 = -3;
+const EINTR: i64 = -4;
 const EIO: i64 = -5;
+pub(crate) const E2BIG: i64 = -7;
 const ENOEXEC: i64 = -8;
 const ECHILD: i64 = -10;
 const EAGAIN: i64 = -11;
@@ -42,17 +48,23 @@ const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EMFILE: i64 = -24;
 const ENOSPC: i64 = -28;
+const ERANGE: i64 = -34;
 
 const _: () = assert!(USER_STACK_GUARD + PAGE_SIZE == USER_STACK_BASE);
 const _: () = assert!(USER_STACK_BASE + PAGE_SIZE == USER_STACK_TOP);
 
 static NEXT_ASID: AtomicU16 = AtomicU16::new(1);
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
+static FOREGROUND_PID: AtomicUsize = AtomicUsize::new(0);
 static REAPER_STARTED: IrqSpinLock<bool> = IrqSpinLock::new(false);
 static PROC_WAITQ: WaitQueue = WaitQueue::new();
 
 type EntropySource = fn(&mut [u8]) -> Result<(), &'static str>;
 static ENTROPY_SOURCE: IrqSpinLock<Option<EntropySource>> = IrqSpinLock::new(None);
+
+unsafe extern "C" {
+    fn enter_el0(entry: usize, user_sp: usize, argc: usize, argv: usize) -> !;
+}
 
 struct UserAddressSpace {
     asid: u16,
@@ -85,12 +97,29 @@ struct Process {
     tid: Option<usize>,
     asid: u16,
     entry: usize,
-    user_sp: usize,
+    stack: InitialStack,
+    foreground_root: Option<usize>,
+    interactive_shell: bool,
     addr_space: Option<UserAddressSpace>,
     fds: Option<Box<FdTable>>,
+    pending_signal: Option<usize>,
     exit_code: Option<i64>,
     completed: bool,
     reaping: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InitialStack {
+    sp: usize,
+    argc: usize,
+    argv: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Launch {
+    Background,
+    Foreground,
+    InteractiveShell,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +149,35 @@ impl ProcessTable {
             .iter_mut()
             .flatten()
             .find(|proc| !proc.completed && proc.tid == Some(tid))
+    }
+
+    fn active(&self, pid: usize) -> Option<&Process> {
+        self.procs
+            .iter()
+            .flatten()
+            .find(|proc| proc.pid == pid && !proc.completed)
+    }
+
+    fn foreground_root(&self) -> Option<usize> {
+        self.active(FOREGROUND_PID.load(Ordering::Relaxed))?
+            .foreground_root
+    }
+
+    fn set_foreground_leaf(&self, root: usize) {
+        let mut leaf = self.active(root);
+        while let Some(parent) = leaf {
+            let child = self
+                .procs
+                .iter()
+                .flatten()
+                .filter(|proc| proc.parent_pid == Some(parent.pid) && !proc.completed)
+                .max_by_key(|proc| proc.pid);
+            if child.is_none() {
+                break;
+            }
+            leaf = child;
+        }
+        FOREGROUND_PID.store(leaf.map_or(0, |proc| proc.pid), Ordering::Relaxed);
     }
 
     fn record_exit(&mut self, exit: ExitRecord) {
@@ -170,10 +228,18 @@ impl ElfBytes<'_> {
 }
 
 pub trait ElfSource<'a> {
+    fn filename(&self) -> Option<&'a str> {
+        None
+    }
+
     fn into_elf_bytes(self) -> Result<ElfBytes<'a>, &'static str>;
 }
 
 impl<'a> ElfSource<'a> for &'a str {
+    fn filename(&self) -> Option<&'a str> {
+        Some(self)
+    }
+
     fn into_elf_bytes(self) -> Result<ElfBytes<'a>, &'static str> {
         crate::fs::read_file(self).map(ElfBytes::Owned)
     }
@@ -238,64 +304,25 @@ fn alloc_asid(procs: &[Option<Process>; MAX_PROCS]) -> u16 {
     }
 }
 
-// SAFETY: Caller guarantees active `TTBR0_EL1` maps `entry` as `UserRx` and `user_sp` as the top
-// of a mapped `UserRw` stack for the current EL0 task.
-#[unsafe(naked)]
-unsafe extern "C" fn enter_el0(entry: usize, user_sp: usize) -> ! {
-    naked_asm!(
-        "msr daifset, #2",
-        "isb",
-        "msr sp_el0, x1",
-        "msr elr_el1, x0",
-        "msr spsr_el1, xzr", // EL0t, DAIF unmasked
-        "mov x0, xzr",
-        "mov x1, xzr",
-        "mov x2, xzr",
-        "mov x3, xzr",
-        "mov x4, xzr",
-        "mov x5, xzr",
-        "mov x6, xzr",
-        "mov x7, xzr",
-        "mov x8, xzr",
-        "mov x9, xzr",
-        "mov x10, xzr",
-        "mov x11, xzr",
-        "mov x12, xzr",
-        "mov x13, xzr",
-        "mov x14, xzr",
-        "mov x15, xzr",
-        "mov x16, xzr",
-        "mov x17, xzr",
-        "mov x18, xzr",
-        "mov x19, xzr",
-        "mov x20, xzr",
-        "mov x21, xzr",
-        "mov x22, xzr",
-        "mov x23, xzr",
-        "mov x24, xzr",
-        "mov x25, xzr",
-        "mov x26, xzr",
-        "mov x27, xzr",
-        "mov x28, xzr",
-        "mov x29, xzr",
-        "mov x30, xzr",
-        "eret",
-    );
-}
-
 extern "C" fn el0_task_entry(proc_idx: usize) -> ! {
     let tid = crate::scheduler::current_tid();
-    let (entry, user_sp) = {
+    let (entry, stack) = {
         let mut table = PROCESSES.lock();
         let proc = table.procs[proc_idx]
             .as_mut()
             .expect("el0_task_entry: missing process control block");
         proc.tid = Some(tid);
-        (proc.entry, proc.user_sp)
+        let startup = (proc.entry, proc.stack);
+        let pid = proc.pid;
+        if proc.foreground_root == Some(pid) {
+            table.set_foreground_leaf(pid);
+        }
+        startup
     };
-    // SAFETY: `scheduler::spawn_with_ttbr0` activated this process's `TTBR0_EL1`, which maps
-    // `entry` as `UserRx` and `user_sp - PAGE_SIZE..user_sp` as `UserRw`.
-    unsafe { enter_el0(entry, user_sp) }
+    terminate_if_signaled();
+    // SAFETY: The scheduler installed the process's TTBR0 with an executable entry
+    // and a writable stack page containing the serialized argument vector.
+    unsafe { enter_el0(entry, stack.sp, stack.argc, stack.argv) }
 }
 
 extern "C" fn el0_reaper(_arg: usize) -> ! {
@@ -371,6 +398,59 @@ fn ensure_reaper_started() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn pending_signal() -> Option<usize> {
+    let tid = crate::scheduler::current_tid();
+    PROCESSES.lock().by_tid(tid)?.pending_signal
+}
+
+pub fn terminate_if_signaled() {
+    if pending_signal().is_some() {
+        exit_to_el1(0);
+    }
+}
+
+fn kill_pid(pid: Option<usize>, sig: usize) -> bool {
+    let (target, tid) = {
+        let mut table = PROCESSES.lock();
+        let target = pid.unwrap_or_else(|| FOREGROUND_PID.load(Ordering::Relaxed));
+        let Some(proc) = table
+            .procs
+            .iter_mut()
+            .flatten()
+            .find(|proc| proc.pid == target && !proc.completed)
+        else {
+            return false;
+        };
+        if pid.is_none() && proc.interactive_shell {
+            return false;
+        }
+        if proc.pending_signal != Some(SIGKILL) {
+            proc.pending_signal = Some(sig);
+        }
+        (target, proc.tid)
+    };
+    if let Some(tid) = tid {
+        crate::scheduler::interrupt(tid, || {
+            PROCESSES
+                .lock()
+                .by_tid(tid)
+                .is_some_and(|proc| proc.pid == target && proc.pending_signal.is_some())
+        });
+    }
+    true
+}
+
+pub fn sys_kill(pid: usize, sig: usize) -> i64 {
+    if !matches!(sig, SIGINT | SIGKILL) {
+        return EINVAL;
+    }
+    if kill_pid(Some(pid), sig) { 0 } else { ESRCH }
+}
+
+pub fn sigint_foreground() -> bool {
+    kill_pid(None, SIGINT)
+}
+
 pub fn exit_to_el1(code: i32) -> ! {
     let tid = crate::scheduler::current_tid();
     // SAFETY: Clearing `SP_EL0` at EL1 before exiting the EL0 thread has no memory side effects.
@@ -389,11 +469,19 @@ pub fn exit_to_el1(code: i32) -> ! {
 
     let addr_space = {
         let mut table = PROCESSES.lock();
-        table.by_tid(tid).and_then(|proc| {
-            proc.exit_code = Some(i64::from(code));
+        let foreground_root = table.foreground_root();
+        let addr_space = table.by_tid(tid).and_then(|proc| {
+            proc.exit_code = Some(
+                proc.pending_signal
+                    .map_or(i64::from(code), |sig| -128 - sig as i64),
+            );
             proc.completed = true;
             proc.addr_space.take()
-        })
+        });
+        if let Some(root) = foreground_root {
+            table.set_foreground_leaf(root);
+        }
+        addr_space
     };
     drop(addr_space);
     PROC_WAITQ.wake_all();
@@ -401,7 +489,7 @@ pub fn exit_to_el1(code: i32) -> ! {
     crate::scheduler::exit_current();
 }
 
-fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize), &'static str> {
+fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'static str> {
     if image.len() < ELF_HDR_SIZE {
         return Err("elf: image shorter than 64-byte header");
     }
@@ -599,11 +687,59 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize), &'static st
         );
     }
 
-    Ok((addr_space, entry))
+    Ok((addr_space, entry, stack_phys))
 }
 
-fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'static str> {
-    let (mut addr_space, entry) = load_elf_image(image)?;
+fn validate_args(args: &[&str]) -> Result<(), &'static str> {
+    if args.len() > MAX_ARGS {
+        return Err("user: arguments too large");
+    }
+    let mut payload = (args.len() + 1) * size_of::<usize>();
+    for arg in args {
+        payload = payload.saturating_add(arg.len()).saturating_add(1);
+        if payload > MAX_ARG_PAYLOAD {
+            return Err("user: arguments too large");
+        }
+        if arg.as_bytes().contains(&0) {
+            return Err("user: argument contains NUL");
+        }
+    }
+    Ok(())
+}
+
+fn write_initial_stack(stack_phys: usize, args: &[&str]) -> InitialStack {
+    // SAFETY: The caller owns this mapped stack frame and has not published its page table.
+    let stack = unsafe { &mut *(phys_to_virt(stack_phys) as *mut [u8; PAGE_SIZE]) };
+    let mut offset = USER_STACK_TOP - USER_STACK_BASE;
+    let mut pointers = [0usize; MAX_ARGS + 1];
+    for (arg, pointer) in args.iter().zip(&mut pointers).rev() {
+        offset -= arg.len() + 1;
+        stack[offset..offset + arg.len()].copy_from_slice(arg.as_bytes());
+        stack[offset + arg.len()] = 0;
+        *pointer = USER_STACK_BASE + offset;
+    }
+    let argv = (offset & !7) - (args.len() + 1) * size_of::<usize>();
+    for (slot, pointer) in stack[argv..]
+        .chunks_exact_mut(size_of::<usize>())
+        .zip(&pointers[..=args.len()])
+    {
+        slot.copy_from_slice(&pointer.to_le_bytes());
+    }
+    InitialStack {
+        sp: USER_STACK_BASE + (argv & !15),
+        argc: args.len(),
+        argv: USER_STACK_BASE + argv,
+    }
+}
+
+fn spawn_process(
+    image: &[u8],
+    parent_pid: Option<usize>,
+    args: &[&str],
+    launch: Launch,
+) -> Result<usize, &'static str> {
+    let (mut addr_space, entry, stack_phys) = load_elf_image(image)?;
+    let stack = write_initial_stack(stack_phys, args);
 
     let (proc_idx, pid, ttbr0) = {
         let mut table = PROCESSES.lock();
@@ -612,19 +748,22 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
             drop(addr_space);
             return Err("user: process table full");
         };
-        let fds = if let Some(parent_pid) = parent_pid {
-            table
-                .procs
-                .iter()
-                .flatten()
-                .find(|proc| proc.pid == parent_pid)
-                .and_then(|proc| proc.fds.as_ref())
-                .ok_or("user: parent descriptor table unavailable")?
-                .clone_table()
-        } else {
-            FdTable::new_stdio()
-        };
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        let (fds, foreground_root) = if let Some(parent_pid) = parent_pid {
+            let parent = table
+                .active(parent_pid)
+                .ok_or("user: parent descriptor table unavailable")?;
+            let fds = parent
+                .fds
+                .as_ref()
+                .ok_or("user: parent descriptor table unavailable")?;
+            (Box::new(fds.clone_table()), parent.foreground_root)
+        } else {
+            (
+                Box::new(FdTable::new_stdio()),
+                (!matches!(launch, Launch::Background)).then_some(pid),
+            )
+        };
         let asid = alloc_asid(&table.procs);
         addr_space.asid = asid;
         let ttbr0 = addr_space.ttbr0();
@@ -634,13 +773,21 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
             tid: None,
             asid,
             entry,
-            user_sp: USER_STACK_TOP,
+            stack,
+            foreground_root,
+            interactive_shell: matches!(launch, Launch::InteractiveShell),
             addr_space: Some(addr_space),
-            fds: Some(Box::new(fds)),
+            fds: Some(fds),
+            pending_signal: None,
             exit_code: None,
             completed: false,
             reaping: false,
         });
+        if let Some(root) = foreground_root
+            && table.foreground_root() == Some(root)
+        {
+            table.set_foreground_leaf(root);
+        }
         (slot_idx, pid, ttbr0)
     };
 
@@ -648,11 +795,16 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
     else {
         let failed = {
             let mut table = PROCESSES.lock();
+            let foreground_root = table.foreground_root();
             if table.procs[proc_idx]
                 .as_ref()
                 .is_some_and(|proc| proc.pid == pid)
             {
-                table.procs[proc_idx].take()
+                let failed = table.procs[proc_idx].take();
+                if let Some(root) = foreground_root {
+                    table.set_foreground_leaf(root);
+                }
+                failed
             } else {
                 None
             }
@@ -675,7 +827,7 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
 
 pub fn wait_pid(pid: usize) -> Result<i64, &'static str> {
     loop {
-        PROC_WAITQ.wait_until(|| {
+        if !PROC_WAITQ.wait_until(|| {
             let table = PROCESSES.lock();
             if table.has_exit(pid) {
                 return true;
@@ -684,7 +836,9 @@ pub fn wait_pid(pid: usize) -> Result<i64, &'static str> {
                 Some(proc) => proc.completed && !proc.reaping,
                 None => true,
             }
-        });
+        }) {
+            return Err("user: wait interrupted");
+        }
 
         let claim = {
             let mut table = PROCESSES.lock();
@@ -737,20 +891,40 @@ pub fn wait_pid(pid: usize) -> Result<i64, &'static str> {
 }
 
 pub fn exec_elf<'a, S: ElfSource<'a>>(source: S) -> Result<i64, &'static str> {
+    let path = source.filename();
+    let args = path.as_slice();
+    let launch = if path.is_some_and(|path| path.strip_prefix("./").unwrap_or(path) == "sh.elf") {
+        Launch::InteractiveShell
+    } else {
+        Launch::Foreground
+    };
     let bytes = source.into_elf_bytes()?;
-    let pid = spawn_process(bytes.as_slice(), None)?;
+    validate_args(args)?;
+    let pid = spawn_process(bytes.as_slice(), None, args, launch)?;
     drop(bytes);
     wait_pid(pid)
 }
 
 pub fn spawn_elf(filename: &str) -> Result<usize, &'static str> {
-    spawn_file(filename, None)
+    spawn_file(filename, None, None)
 }
 
-fn spawn_file(filename: &str, parent_pid: Option<usize>) -> Result<usize, &'static str> {
+fn spawn_file(
+    filename: &str,
+    parent_pid: Option<usize>,
+    args: Option<&[&str]>,
+) -> Result<usize, &'static str> {
+    if let Some(args) = args {
+        validate_args(args)?;
+    }
     let bytes = crate::fs::read_file(filename)?;
     ensure_reaper_started()?;
-    spawn_process(&bytes, parent_pid)
+    spawn_process(
+        &bytes,
+        parent_pid,
+        args.unwrap_or(&[filename]),
+        Launch::Background,
+    )
 }
 
 fn with_current_fds<T>(op: impl FnOnce(&mut FdTable) -> Result<T, i64>) -> Result<T, i64> {
@@ -782,6 +956,9 @@ pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
                     count += 1;
                 } else if count == 0 {
                     crate::uart::wait_for_input();
+                    if pending_signal().is_some() {
+                        return Err(EINTR);
+                    }
                 } else {
                     break;
                 }
@@ -900,6 +1077,19 @@ pub fn sys_unlink(path: &str) -> i64 {
     crate::fs::remove_file(path).map_or_else(file_errno, |()| 0)
 }
 
+pub fn sys_readdir(index: usize, name_dst: &mut [u8], size_out: &mut usize) -> i64 {
+    let mut name = [0; FILE_NAME_SIZE];
+    let Some((len, size)) = crate::fs::entry_at(index, &mut name) else {
+        return 0;
+    };
+    let Some(dst) = name_dst.get_mut(..len) else {
+        return ERANGE;
+    };
+    dst.copy_from_slice(&name[..len]);
+    *size_out = size;
+    len as i64
+}
+
 pub fn sys_close(fd: usize) -> i64 {
     with_current_fds(|fds| fds.close(fd)).map_or_else(|errno| errno, |()| 0)
 }
@@ -933,12 +1123,22 @@ pub fn sys_pipe() -> Result<(usize, usize), i64> {
 }
 
 pub fn sys_spawn(path: &str) -> i64 {
+    spawn_for_current_process(path, None)
+}
+
+pub fn sys_spawn_with_args(path: &str, args: &[&str]) -> i64 {
+    spawn_for_current_process(path, Some(args))
+}
+
+fn spawn_for_current_process(path: &str, args: Option<&[&str]>) -> i64 {
     let tid = crate::scheduler::current_tid();
     let Some(parent_pid) = PROCESSES.lock().by_tid(tid).map(|proc| proc.pid) else {
         return ESRCH;
     };
-    match spawn_file(path, Some(parent_pid)) {
+    match spawn_file(path, Some(parent_pid), args) {
         Ok(pid) => pid as i64,
+        Err("user: arguments too large") => E2BIG,
+        Err("user: argument contains NUL") => EINVAL,
         Err("user: parent descriptor table unavailable") => ESRCH,
         Err("user: process table full" | "user: scheduler task slots exhausted") => EAGAIN,
         Err("elf: out of physical memory") => ENOMEM,
@@ -957,5 +1157,9 @@ pub fn sys_waitpid(pid: usize) -> i64 {
         return ECHILD;
     }
     drop(table);
-    wait_pid(pid).unwrap_or(ECHILD)
+    match wait_pid(pid) {
+        Ok(code) => code,
+        Err("user: wait interrupted") => EINTR,
+        Err(_) => ECHILD,
+    }
 }
