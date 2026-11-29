@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
@@ -36,6 +37,7 @@ const ENOEXEC: i64 = -8;
 const ECHILD: i64 = -10;
 const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
+const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EMFILE: i64 = -24;
@@ -48,6 +50,9 @@ static NEXT_ASID: AtomicU16 = AtomicU16::new(1);
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
 static REAPER_STARTED: IrqSpinLock<bool> = IrqSpinLock::new(false);
 static PROC_WAITQ: WaitQueue = WaitQueue::new();
+
+type EntropySource = fn(&mut [u8]) -> Result<(), &'static str>;
+static ENTROPY_SOURCE: IrqSpinLock<Option<EntropySource>> = IrqSpinLock::new(None);
 
 struct UserAddressSpace {
     asid: u16,
@@ -82,7 +87,7 @@ struct Process {
     entry: usize,
     user_sp: usize,
     addr_space: Option<UserAddressSpace>,
-    fds: Option<FdTable>,
+    fds: Option<Box<FdTable>>,
     exit_code: Option<i64>,
     completed: bool,
     reaping: bool,
@@ -607,6 +612,18 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
             drop(addr_space);
             return Err("user: process table full");
         };
+        let fds = if let Some(parent_pid) = parent_pid {
+            table
+                .procs
+                .iter()
+                .flatten()
+                .find(|proc| proc.pid == parent_pid)
+                .and_then(|proc| proc.fds.as_ref())
+                .ok_or("user: parent descriptor table unavailable")?
+                .clone_table()
+        } else {
+            FdTable::new_stdio()
+        };
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         let asid = alloc_asid(&table.procs);
         addr_space.asid = asid;
@@ -619,7 +636,7 @@ fn spawn_process(image: &[u8], parent_pid: Option<usize>) -> Result<usize, &'sta
             entry,
             user_sp: USER_STACK_TOP,
             addr_space: Some(addr_space),
-            fds: Some(FdTable::new_stdio()),
+            fds: Some(Box::new(fds)),
             exit_code: None,
             completed: false,
             reaping: false,
@@ -727,8 +744,10 @@ pub fn exec_elf<'a, S: ElfSource<'a>>(source: S) -> Result<i64, &'static str> {
 }
 
 pub fn spawn_elf(filename: &str) -> Result<usize, &'static str> {
-    let tid = crate::scheduler::current_tid();
-    let parent_pid = PROCESSES.lock().by_tid(tid).map(|proc| proc.pid);
+    spawn_file(filename, None)
+}
+
+fn spawn_file(filename: &str, parent_pid: Option<usize>) -> Result<usize, &'static str> {
     let bytes = crate::fs::read_file(filename)?;
     ensure_reaper_started()?;
     spawn_process(&bytes, parent_pid)
@@ -885,6 +904,22 @@ pub fn sys_close(fd: usize) -> i64 {
     with_current_fds(|fds| fds.close(fd)).map_or_else(|errno| errno, |()| 0)
 }
 
+pub fn sys_dup2(oldfd: usize, newfd: usize) -> i64 {
+    with_current_fds(|fds| fds.dup2(oldfd, newfd)).map_or_else(|errno| errno, |fd| fd as i64)
+}
+
+pub fn set_entropy_source(fill_bytes: EntropySource) {
+    *ENTROPY_SOURCE.lock() = Some(fill_bytes);
+}
+
+pub fn sys_getrandom(buf: &mut [u8]) -> i64 {
+    let source = *ENTROPY_SOURCE.lock();
+    match source {
+        Some(fill_bytes) => fill_bytes(buf).map_or(EIO, |()| buf.len() as i64),
+        None => ENODEV,
+    }
+}
+
 pub fn sys_pipe() -> Result<(usize, usize), i64> {
     with_current_fds(|fds| {
         if !fds.has_capacity(2) {
@@ -898,8 +933,13 @@ pub fn sys_pipe() -> Result<(usize, usize), i64> {
 }
 
 pub fn sys_spawn(path: &str) -> i64 {
-    match spawn_elf(path) {
+    let tid = crate::scheduler::current_tid();
+    let Some(parent_pid) = PROCESSES.lock().by_tid(tid).map(|proc| proc.pid) else {
+        return ESRCH;
+    };
+    match spawn_file(path, Some(parent_pid)) {
         Ok(pid) => pid as i64,
+        Err("user: parent descriptor table unavailable") => ESRCH,
         Err("user: process table full" | "user: scheduler task slots exhausted") => EAGAIN,
         Err("elf: out of physical memory") => ENOMEM,
         Err(error) if error.starts_with("elf:") => ENOEXEC,
