@@ -95,6 +95,12 @@ run_command() {
     prompt=$((prompt + 1))
 }
 
+run_shell_command() {
+    wait_for_log "sh> " "$shell_prompt"
+    printf '%s\n' "$1"
+    shell_prompt=$((shell_prompt + 1))
+}
+
 boot_one() {
     run_command "fsinfo"
     run_command "write persist.txt hello-aegis-fs"
@@ -128,6 +134,16 @@ boot_two() {
         "help" \
         "echo hello from el0 shell" \
         "cat motd.txt" \
+        "ls.elf" \
+        "ls" \
+        "run echo.elf alpha beta gamma" \
+        "echo.elf alpha beta gamma | wc.elf" \
+        "cat.elf motd.txt | wc.elf" \
+        "cat.elf < readme.txt" \
+        "cat.elf motd.txt readme.txt" \
+        "cat.elf missing.txt" \
+        "kill 9999" \
+        "kill 9999 2" \
         "touch el0note.txt" \
         "fsinfo" \
         "append el0note.txt contents-that-touch-must-preserve" \
@@ -157,13 +173,18 @@ boot_two() {
         "rand 16 >> stream.txt" \
         "rand 16 >> stream.txt" \
         "cat stream.txt | cat | wc.elf" \
-        "rm stream.txt" \
-        "exit"
+        "rm stream.txt"
     do
-        wait_for_log "sh> " "$shell_prompt"
-        printf '%s\n' "$cmd"
-        shell_prompt=$((shell_prompt + 1))
+        run_shell_command "$cmd"
     done
+
+    run_shell_command "run cat.elf"
+    wait_for_log "sh> run cat.elf"
+    printf '%s\n' "foreground-cat-ready"
+    wait_for_log "foreground-cat-ready"
+    printf '\003'
+    run_shell_command "echo shell survived Ctrl-C"
+    run_shell_command "exit"
 
     wait_for_log "[exec] exited with code 0" 2
     run_command "meminfo"
@@ -240,7 +261,7 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-assert_line "Aegis v0.8.0 (aarch64-unknown-none)"
+assert_line "Aegis v0.9.0 (aarch64-unknown-none)"
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
 assert_contains "0 frames leaked"
@@ -274,14 +295,15 @@ assert_shell_line() {
 }
 
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
-for command in "help" "echo <text>" "fsinfo" "cat <file>" "touch <file>" \
+for command in "help" "echo <text>" "fsinfo" "ls" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
-    "uptime" "rand [N]" "run <file>" "pipetest" "exit [code]" "cmd1 | cmd2"; do
+    "uptime" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
+    "pipetest" "exit [code]" "cmd1 | cmd2"; do
     assert_shell_line "$command"
 done
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 6/32 files$'; then
+if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 9/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -298,6 +320,30 @@ assert_shell_line "[sh] exited with code 0"
 assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
+listing=$(command_output "sh> ls.elf")
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf; do
+    if ! printf '%s\n' "$listing" | awk -v name="$file" '
+        $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
+        END { exit !found }
+    '; then
+        fail "expected ls.elf to list $file with its byte size"
+    fi
+done
+assert_command_output "sh> ls" "$listing"
+assert_command_output "sh> run echo.elf alpha beta gamma" "alpha beta gamma
+[sh] exited with code 0"
+assert_command_output "sh> echo.elf alpha beta gamma | wc.elf" "1 3 17"
+assert_command_output "sh> cat.elf motd.txt | wc.elf" "1 3 18"
+assert_command_output "sh> cat.elf < readme.txt" "Use touch, write, append, and rm to manage files in AegisFS."
+assert_command_output "sh> cat.elf motd.txt readme.txt" "Welcome to Aegis!
+Use touch, write, append, and rm to manage files in AegisFS."
+assert_command_output "sh> cat.elf missing.txt" "cat: cannot open missing.txt
+[sh] process exited with code 1"
+assert_command_output "sh> kill 9999" "kill: cannot signal 9999 (-3)"
+assert_command_output "sh> kill 9999 2" "kill: cannot signal 9999 (-3)"
+assert_command_output "sh> run cat.elf" "foreground-cat-ready
+[sh] exited with code -130"
+assert_command_output "sh> echo shell survived Ctrl-C" "shell survived Ctrl-C"
 assert_command_output "sh> echo one two three | wc.elf" "1 3 14"
 assert_command_output "sh> cat motd.txt | wc.elf > wc.out" ""
 assert_command_output "sh> cat wc.out" "1 3 18"
@@ -327,4 +373,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: AegisFS persistence, higher-half SMP and PMM, VirtIO-RNG, and EL0 pipelines and redirection"
+echo "PASS: AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, and Ctrl-C"
