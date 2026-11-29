@@ -105,6 +105,9 @@ pub fn handle_irq() {
     let mut received = false;
     while (read_reg(FR) & FR_RXFE) == 0 {
         let byte = (read_reg(DR) & 0xFF) as u8;
+        if byte == 0x03 && crate::user::sigint_foreground() {
+            continue;
+        }
         received |= RX_RING.push(byte);
     }
     write_reg(ICR, IMSC_RXIM | IMSC_RTIM);
