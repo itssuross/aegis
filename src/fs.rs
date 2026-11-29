@@ -289,6 +289,14 @@ pub fn find(name: &str) -> Option<FileMeta> {
     fs.meta(fs.index(name)?)
 }
 
+#[allow(dead_code, reason = "consumed by SYS_READDIR")]
+pub fn entry_at(index: usize, name_out: &mut [u8; 48]) -> Option<(usize, usize)> {
+    let mounted = FS.lock();
+    let entry = mounted.as_ref()?.entries.iter().flatten().nth(index)?;
+    *name_out = entry.name;
+    Some((entry.name_len(), entry.size as usize))
+}
+
 fn read_extent(meta: &FileMeta, mut offset: usize, dst: &mut [u8]) -> Result<usize, &'static str> {
     let count = dst.len().min(meta.size.saturating_sub(offset));
     let mut dst = &mut dst[..count];
