@@ -18,6 +18,8 @@ const SYS_UNLINK: u64 = 206;
 const SYS_FSINFO: u64 = 207;
 const SYS_DUP2: u64 = 208;
 const SYS_GETRANDOM: u64 = 209;
+const SYS_KILL: u64 = 210;
+const SYS_READDIR: u64 = 211;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -34,9 +36,11 @@ const SAVED_STDIN: usize = 14;
 const SAVED_STDOUT: usize = 15;
 const MAX_PIPELINE_STAGES: usize = 15;
 const LINE_BUF_LEN: usize = 128;
+const MAX_ARGS: usize = 16;
+const NAME_CAPACITY: usize = 48;
 
 // SAFETY: Callers must supply arguments and valid buffers for the selected syscall.
-unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize) -> i64 {
+unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize, arg3: usize) -> i64 {
     let result: i64;
     // SAFETY: Arguments follow the syscall ABI, which preserves registers other than x0.
     unsafe {
@@ -46,6 +50,7 @@ unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize) -> i64 {
             inlateout("x0") arg0 => result,
             in("x1") arg1,
             in("x2") arg2,
+            in("x3") arg3,
             options(nostack),
         );
     }
@@ -54,62 +59,88 @@ unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize) -> i64 {
 
 fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
     // SAFETY: The syscall can write up to buf.len() bytes into this writable slice.
-    unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len()) }
+    unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len(), 0) }
 }
 
 fn sys_write(fd: usize, buf: &[u8]) -> i64 {
     // SAFETY: This slice is readable for the duration of the syscall.
-    unsafe { syscall(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) }
+    unsafe { syscall(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len(), 0) }
 }
 
 fn sys_open(path: &str, flags: usize) -> i64 {
     // SAFETY: The path points to readable UTF-8 bytes for the duration of the syscall.
-    unsafe { syscall(SYS_OPEN, path.as_ptr() as usize, path.len(), flags) }
+    unsafe { syscall(SYS_OPEN, path.as_ptr() as usize, path.len(), flags, 0) }
 }
 
 fn sys_unlink(path: &str) -> i64 {
     // SAFETY: The path points to readable UTF-8 bytes for the duration of the syscall.
-    unsafe { syscall(SYS_UNLINK, path.as_ptr() as usize, path.len(), 0) }
+    unsafe { syscall(SYS_UNLINK, path.as_ptr() as usize, path.len(), 0, 0) }
 }
 
 fn sys_fsinfo(stats: &mut [u32; 5]) -> i64 {
     // SAFETY: The syscall writes five u32 counters into this writable array.
-    unsafe { syscall(SYS_FSINFO, stats.as_mut_ptr() as usize, 0, 0) }
+    unsafe { syscall(SYS_FSINFO, stats.as_mut_ptr() as usize, 0, 0, 0) }
 }
 
 fn sys_close(fd: usize) -> i64 {
     // SAFETY: The kernel checks the descriptor number and takes no pointer arguments.
-    unsafe { syscall(SYS_CLOSE, fd, 0, 0) }
+    unsafe { syscall(SYS_CLOSE, fd, 0, 0, 0) }
 }
 
 fn sys_dup2(oldfd: usize, newfd: usize) -> i64 {
     // SAFETY: The kernel validates both descriptor numbers.
-    unsafe { syscall(SYS_DUP2, oldfd, newfd, 0) }
+    unsafe { syscall(SYS_DUP2, oldfd, newfd, 0, 0) }
 }
 
 fn sys_getrandom(buf: &mut [u8]) -> i64 {
     // SAFETY: The slice is writable for the full requested length.
-    unsafe { syscall(SYS_GETRANDOM, buf.as_mut_ptr() as usize, buf.len(), 0) }
+    unsafe { syscall(SYS_GETRANDOM, buf.as_mut_ptr() as usize, buf.len(), 0, 0) }
 }
 
 fn sys_pipe(pair: &mut [u32; 2]) -> i64 {
     // SAFETY: The syscall writes two u32 descriptors into this writable array.
-    unsafe { syscall(SYS_PIPE, pair.as_mut_ptr() as usize, 0, 0) }
+    unsafe { syscall(SYS_PIPE, pair.as_mut_ptr() as usize, 0, 0, 0) }
 }
 
-fn sys_spawn(path: &str) -> i64 {
-    // SAFETY: The path points to readable UTF-8 bytes for the duration of the syscall.
-    unsafe { syscall(SYS_SPAWN, path.as_ptr() as usize, path.len(), 0) }
+fn sys_spawn(path: &str, argv: &[[usize; 2]]) -> i64 {
+    // SAFETY: The path, argument pairs, and strings are readable for the call.
+    unsafe {
+        syscall(
+            SYS_SPAWN,
+            path.as_ptr() as usize,
+            path.len(),
+            argv.as_ptr() as usize,
+            argv.len(),
+        )
+    }
+}
+
+fn sys_kill(pid: usize, signal: usize) -> i64 {
+    // SAFETY: SYS_KILL takes a PID and a signal number, with no pointers.
+    unsafe { syscall(SYS_KILL, pid, signal, 0, 0) }
+}
+
+fn sys_readdir(index: usize, name: &mut [u8], size: &mut usize) -> i64 {
+    // SAFETY: The name slice and size word are writable for the call.
+    unsafe {
+        syscall(
+            SYS_READDIR,
+            index,
+            name.as_mut_ptr() as usize,
+            name.len(),
+            size as *mut usize as usize,
+        )
+    }
 }
 
 fn sys_waitpid(pid: usize) -> i64 {
     // SAFETY: The kernel checks the PID and takes no pointer arguments.
-    unsafe { syscall(SYS_WAITPID, pid, 0, 0) }
+    unsafe { syscall(SYS_WAITPID, pid, 0, 0, 0) }
 }
 
 fn sys_uptime_ms() -> u64 {
     // SAFETY: This syscall takes no arguments.
-    unsafe { syscall(SYS_UPTIME_MS, 0, 0, 0) as u64 }
+    unsafe { syscall(SYS_UPTIME_MS, 0, 0, 0, 0) as u64 }
 }
 
 fn sys_exit(code: i32) -> ! {
@@ -223,6 +254,28 @@ fn fsinfo() {
     );
 }
 
+fn ls() {
+    let mut name = [0; NAME_CAPACITY];
+    for index in 0.. {
+        let mut size = 0;
+        let len = sys_readdir(index, &mut name, &mut size);
+        if len == 0 {
+            break;
+        }
+        if len < 0 || len as usize > name.len() {
+            let _ = writeln!(Output(STDERR), "ls: readdir failed ({len})");
+            break;
+        }
+        let Ok(name) = core::str::from_utf8(&name[..len as usize]) else {
+            let _ = writeln!(Output(STDERR), "ls: invalid filename");
+            break;
+        };
+        if writeln!(Output(STDOUT), "{name}  ({size} bytes)").is_err() {
+            break;
+        }
+    }
+}
+
 fn write_file(command: &str, path: &str, flags: usize, text: &str) {
     let fd = sys_open(path, O_WRONLY | O_CREAT | flags);
     if fd < 0 {
@@ -242,8 +295,18 @@ struct Child {
     report_exit: bool,
 }
 
-fn spawn(path: &str, report_exit: bool) -> Option<Child> {
-    let pid = sys_spawn(path);
+fn spawn(path: &str, args: &str, report_exit: bool) -> Option<Child> {
+    let mut argv = [[0; 2]; MAX_ARGS];
+    let mut argc = 0;
+    for word in core::iter::once(path).chain(args.split_whitespace()) {
+        let Some(pair) = argv.get_mut(argc) else {
+            let _ = writeln!(Output(STDERR), "run: too many arguments (max {MAX_ARGS})");
+            return None;
+        };
+        *pair = [word.as_ptr() as usize, word.len()];
+        argc += 1;
+    }
+    let pid = sys_spawn(path, &argv[..argc]);
     if pid < 0 {
         let _ = writeln!(Output(STDERR), "run: cannot spawn {path} ({pid})");
         return None;
@@ -252,6 +315,23 @@ fn spawn(path: &str, report_exit: bool) -> Option<Child> {
         pid: pid as usize,
         report_exit,
     })
+}
+
+fn kill(args: &str) {
+    let mut words = args.split_whitespace();
+    let pid = words.next().and_then(|word| word.parse::<usize>().ok());
+    let signal = words.next().map_or(Ok(9), str::parse::<usize>);
+    match (pid, signal, words.next()) {
+        (Some(pid), Ok(signal @ (2 | 9)), None) => {
+            let result = sys_kill(pid, signal);
+            if result < 0 {
+                let _ = writeln!(Output(STDERR), "kill: cannot signal {pid} ({result})");
+            }
+        }
+        _ => {
+            let _ = writeln!(Output(STDERR), "usage: kill <pid> [sig]");
+        }
+    }
 }
 
 impl Child {
@@ -338,10 +418,10 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
     match command {
         "" => {}
         "help" => print(concat!(
-            "help\necho <text>\nfsinfo\ncat <file>\ntouch <file>\n",
+            "help\necho <text>\nfsinfo\nls\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
-            "uptime\nrand [N]\nrun <file>\npipetest\nexit [code]\n",
-            "<file.elf>\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
+            "uptime\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
+            "<file.elf> [args ...]\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
         )),
         "echo" => {
             print(arg);
@@ -349,6 +429,8 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         }
         "fsinfo" if arg.is_empty() => fsinfo(),
         "fsinfo" => print("usage: fsinfo\n"),
+        "ls" if arg.is_empty() => ls(),
+        "ls" => print("usage: ls\n"),
         "cat" => cat(arg.trim_end(), has_input, interactive),
         "touch" | "rm" => {
             let path = arg.trim_end();
@@ -365,7 +447,11 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         }
         "write" | "append" => {
             if let Some((path, text)) = arg.trim_end().split_once(char::is_whitespace) {
-                let flags = if command == "write" { O_TRUNC } else { O_APPEND };
+                let flags = if command == "write" {
+                    O_TRUNC
+                } else {
+                    O_APPEND
+                };
                 write_file(command, path, flags, text.trim_start());
             } else {
                 let _ = writeln!(Output(STDERR), "usage: {command} <file> <text>");
@@ -375,15 +461,19 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
             let _ = writeln!(Output(STDOUT), "uptime: {} ms", sys_uptime_ms());
         }
         "rand" => rand(arg),
-        "run" if arg.is_empty() => print("usage: run <file>\n"),
-        "run" => return spawn(arg.trim_end(), true),
+        "run" if arg.is_empty() => print("usage: run <file> [args ...]\n"),
+        "run" => {
+            let (path, args) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+            return spawn(path, args, true);
+        }
+        "kill" => kill(arg),
         "pipetest" => pipetest(),
         "exit" if arg.is_empty() => sys_exit(0),
         "exit" => match arg.trim_end().parse() {
             Ok(code) => sys_exit(code),
             Err(_) => print("usage: exit [code]\n"),
         },
-        _ if command.ends_with(".elf") && arg.is_empty() => return spawn(command, false),
+        _ if command.ends_with(".elf") => return spawn(command, arg, false),
         _ => {
             let _ = Output(STDERR).write_str("unknown command (type 'help')\n");
         }
@@ -503,7 +593,7 @@ fn launch_stage(
     write_all(writer.0, &[u8::from(has_input)]).map_err(|_| "could not send stage input flag")?;
     write_all(writer.0, stage.command.as_bytes()).map_err(|_| "could not send stage command")?;
     drop(writer);
-    let pid = sys_spawn("sh.elf");
+    let pid = sys_spawn("sh.elf", &[]);
     drop(command);
     if pid < 0 {
         let _ = writeln!(Output(STDERR), "[sh] cannot start pipeline stage ({pid})");
