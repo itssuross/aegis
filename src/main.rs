@@ -16,6 +16,7 @@ mod mmu;
 pub mod pipe;
 pub mod platform;
 pub mod pmm;
+pub mod rng;
 pub mod sync;
 mod scheduler;
 mod shell;
@@ -231,6 +232,15 @@ pub extern "C" fn kmain() -> ! {
         }
     } else {
         kprintln!("[blk] no virtio-blk device found");
+    }
+
+    match rng::init() {
+        Ok(()) => {
+            user::set_entropy_source(rng::fill_bytes);
+            kprintln!("[rng] virtio-rng initialized");
+        }
+        Err("rng: device unavailable") => kprintln!("[rng] no virtio-rng device"),
+        Err(error) => kprintln!("[rng] initialization failed: {}", error),
     }
 
     scheduler::spawn("worker-alpha", worker_alpha);
