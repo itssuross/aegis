@@ -1,12 +1,13 @@
-# Aegis v0.7.0
+# Aegis v0.8.0
 
 ## Overview & Design Constraints
 
 Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on QEMU's `virt` machine. It runs across 4 Cortex-A72 SMP cores at `EL1`, exposes an interactive shell over the PL011 serial console, and executes concurrent, isolated `EL0` ELF64 user programs with per-process 4 KiB virtual address spaces.
 
-- **v0.7.0** adds persistent AegisFS (`AEGISFS1`) on a writable 256 KiB VirtIO block image. The block driver serializes `VIRTIO_BLK_T_OUT` requests across cores. AegisFS stores file data in contiguous extents, grows them in eight-sector increments, and writes directory updates back to the disk.
+- **v0.8.0** adds SMP-safe VirtIO-RNG entropy, `SYS_DUP2` (208), and `SYS_GETRANDOM` (209). `SYS_SPAWN` inherits descriptors through table cloning with reference-counted pipe endpoints. The EL0 shell supports cross-process pipelines, file redirection, and `rand`. The `wc.elf` filter counts lines, words, and bytes from standard input.
+- AegisFS (`AEGISFS1`) persists files on a writable 256 KiB VirtIO block image. The block driver serializes `VIRTIO_BLK_T_OUT` requests across cores. AegisFS stores file data in contiguous extents, grows them in eight-sector increments, and writes directory updates back to the disk.
 - The kernel links at `0xFFFF_FF80_4008_0000` in `TTBR1_EL1` and maps RAM and MMIO linearly with `PHYS_OFFSET = 0xFFFF_FF80_0000_0000`. Per-process `TTBR0_EL1` tables carry only lower-half `EL0` mappings with 16-bit ASIDs, saving the L2 frame previously needed for the kernel RAM identity map. Syscall buffer validation bounds-checks the start and end before probing each page with `AT S1E0R` or `AT S1E0W`.
-- The kernel uses `phys_to_virt` to access PL011, GICv2, and VirtIO MMIO registers and dereference PMM frames. VirtIO-Blk queue and buffer DMA addresses and the PSCI `CPU_ON` entry point use physical addresses produced by `virt_to_phys`.
+- The kernel uses `phys_to_virt` to access PL011, GICv2, and VirtIO MMIO registers and dereference PMM frames. VirtIO-Blk and VirtIO-RNG queue and buffer DMA addresses and the PSCI `CPU_ON` entry point use physical addresses produced by `virt_to_phys`.
 - Per-process file descriptors support console I/O, AegisFS reads and writes, and SMP-safe bounded IPC pipes. `EL0` programs can create, truncate, and append files with `O_CREAT`, `O_TRUNC`, and `O_APPEND`, and remove files with `SYS_UNLINK`. Both `aegis>` and the `EL0` shell `sh.elf` provide `fsinfo`, `touch`, `write`, `append`, and `rm`.
 - Core subsystems include 4-core SMP bring-up via PSCI `CPU_ON` over `hvc #0`, `TPIDR_EL1`-backed `CpuLocal` per-core state, banked GICv2 CPU interfaces with per-core 100 Hz physical timers, 4-core preemptive round-robin scheduling with per-task `TTBR0_EL1` switching, `IrqSpinLock` and `WaitQueue` synchronization, SMP-serialized PL011 serial I/O, and a VirtIO MMIO v2 block driver.
 - Kernel source is entirely freestanding Rust (`no_std`, `no_main`) and AArch64 assembly. It uses Rust's `core` and `alloc` libraries and has zero external crate dependencies.
@@ -17,7 +18,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | File | Responsibility |
 | --- | --- |
 | [`src/boot.S`](src/boot.S) | Brings the primary core to EL1, clears `.bss`, and provides the physical `secondary_entry` trampoline for PSCI-started cores. Both paths enable the MMU, move their stacks and `VBAR_EL1` into the higher half, and branch to higher-half Rust entry points. |
-| [`src/main.rs`](src/main.rs) | Initializes kernel subsystems on Core 0, brings up secondary cores, initializes the 4 KiB PMM and verifies the 3-level page table lifecycle, runs `secondary_main` on cores 1–3, probes `virtio-blk` and mounts AegisFS, checks heap and exception handling at boot, and starts the shell and demo workers. |
+| [`src/main.rs`](src/main.rs) | Initializes kernel subsystems on Core 0, brings up secondary cores, initializes the 4 KiB PMM and verifies the 3-level page table lifecycle, runs `secondary_main` on cores 1–3, probes VirtIO-Blk and VirtIO-RNG, mounts AegisFS, checks heap and exception handling at boot, and starts the shell and demo workers. |
 | [`src/platform.rs`](src/platform.rs) | Defines physical RAM and MMIO addresses, `PAGE_SIZE`, `PHYS_OFFSET`, and the `phys_to_virt` and `virt_to_phys` direct-map conversions. |
 | [`src/pmm.rs`](src/pmm.rs) | Tracks 4 KiB physical frames in a locked bitmap from the physical address of `__heap_end` to `0x4800_0000`. Returns physical frame addresses and zeroes frames through their higher-half aliases. |
 | [`src/smp.rs`](src/smp.rs) | Brings up secondary cores via PSCI `CPU_ON` (`hvc #0`), manages `TPIDR_EL1`-backed `CpuLocal` per-core state and counters, and tracks online CPUs. |
@@ -25,7 +26,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/allocator.rs`](src/allocator.rs) | Implements the global heap allocator with an address-ordered free list, block coalescing, and allocation statistics. |
 | [`src/sync.rs`](src/sync.rs) | Provides IRQ-safe `IrqSpinLock` synchronization and interrupt save/restore helpers. |
 | [`src/exceptions.S`](src/exceptions.S) | Defines the EL1 and EL0 exception vectors and saves and restores exception frames. |
-| [`src/exceptions.rs`](src/exceptions.rs) | Installs the vector table, handles `BRK` traps, and dispatches timer and UART interrupts and `EL0` `SVC #0` calls. Passes open flags in `x2`, routes unlink and filesystem statistics requests, and validates user buffers with `AT S1E0R` and `AT S1E0W`. |
+| [`src/exceptions.rs`](src/exceptions.rs) | Installs the vector table, handles `BRK` traps, and dispatches timer and UART interrupts and `EL0` `SVC #0` calls, including `SYS_DUP2` and `SYS_GETRANDOM`. Validates user buffers with `AT S1E0R` and `AT S1E0W`. |
 | [`src/gic.rs`](src/gic.rs) | Configures the GICv2 distributor (routing UART0 SPI to Core 0), initializes banked per-core CPU interfaces and timer PPIs, and acknowledges and completes interrupts. |
 | [`src/timer.rs`](src/timer.rs) | Programs each core's EL1 physical timer for 100 Hz ticks, updates per-core tick and idle counters, and tracks global millisecond uptime on Core 0. |
 | [`src/scheduler.rs`](src/scheduler.rs) | Manages kernel and `EL0` threads across all 4 SMP cores with per-core idle threads, per-task `TTBR0_EL1` switching, `spawn_with_ttbr0`, `join`, sleep timers, `WaitQueue` blocking, and IRQ-safe preemptive round-robin scheduling. |
@@ -33,13 +34,15 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/uart.rs`](src/uart.rs) | Drives PL011 serial output with `IrqSpinLock`-serialized formatted console printing across SMP cores and drains received bytes into a ring buffer, waking waiters from the UART interrupt handler. |
 | [`src/virtio.rs`](src/virtio.rs) | Discovers VirtIO MMIO v2 devices and implements split virtqueue descriptor management. |
 | [`src/blk.rs`](src/blk.rs) | Reads and writes 512-byte sectors through VirtIO MMIO v2. Serializes `VIRTIO_BLK_T_IN` and `VIRTIO_BLK_T_OUT` requests across cores, accesses registers through the direct map, and submits physical DMA addresses. |
+| [`src/rng.rs`](src/rng.rs) | Detects VirtIO-RNG over MMIO v2 and serializes device-writable entropy requests across cores through a receive split virtqueue. |
 | [`src/fs.rs`](src/fs.rs) | Mounts AegisFS (`AEGISFS1`), manages directory sectors and contiguous file extents, and supports offset reads and writes, growth, append, truncation, and removal. |
-| [`src/fd.rs`](src/fd.rs) | Manages per-process descriptor tables for console standard streams, AegisFS files, and pipe endpoints. Tracks each file's name, access mode, append flag, and byte offset. |
-| [`src/pipe.rs`](src/pipe.rs) | Implements SMP-safe IPC with bounded 1024-byte ring buffers, blocking reads and writes, EOF after the last writer closes, and `EPIPE` after the last reader closes. |
-| [`src/user.rs`](src/user.rs) | Copies `ELF64` segments through the higher-half frame aliases and maps only the image and stack at `0x0040_0000..0x0080_0000` in each process's `TTBR0_EL1`. Uses 16-bit ASIDs, `W^X` page flags, and an unmapped `0x007F_E000` stack guard. Implements descriptor access and offsets, AegisFS open and unlink, child spawn and wait, and resource reaping. |
-| [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for AegisFS statistics and file operations, version and memory telemetry, foreground/background execution, and `exec-stress`. |
+| [`src/fd.rs`](src/fd.rs) | Manages console, AegisFS, and pipe descriptors. Implements `dup2` and table cloning, copying each file's access flags and current byte offset. |
+| [`src/pipe.rs`](src/pipe.rs) | Implements SMP-safe IPC with bounded 1024-byte ring buffers, blocking reads and writes, and reference-counted endpoint cloning. Readers see EOF after the last writer closes. Writers receive `EPIPE` after the last reader closes. |
+| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X`, and an unmapped stack guard. Implements descriptor and file syscalls, clones the parent's descriptor table on `SYS_SPAWN`, and routes `SYS_GETRANDOM` to the boot-registered entropy driver. |
+| [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for entropy, AegisFS file operations, system telemetry, and foreground and background ELF execution. |
 | [`user/hello.rs`](user/hello.rs) | Freestanding `EL0` userspace demo program linked at `0x0040_0000` exercising `SYS_WRITE`, `SYS_SLEEP_MS`, `SYS_SCHED_YIELD`, and `SYS_EXIT`. |
-| [`user/sh.rs`](user/sh.rs) | Freestanding interactive `EL0` shell linked as `sh.elf`. Uses syscalls for filesystem statistics, file creation, reads, writes, append and removal, console I/O, uptime, child execution, and a pipe round-trip test. |
+| [`user/sh.rs`](user/sh.rs) | Freestanding interactive `EL0` shell linked as `sh.elf`. Connects concurrent built-in and ELF stages through inherited pipe descriptors, redirects standard input and output to files, and provides the `rand` built-in. |
+| [`user/wc.rs`](user/wc.rs) | Freestanding `wc.elf` filter that prints newline, whitespace-delimited word, and byte counts for standard input. |
 | [`linker.ld`](linker.ld) | Links the kernel at `0xFFFF_FF80_4008_0000`, derives physical load addresses and a physical boot entry at `0x4008_0000`, and reserves space for the boot stack and 16 MiB heap. |
 
 ## QEMU `virt` Memory Map
@@ -66,7 +69,7 @@ Run `mem` or `meminfo` in the shell to inspect live heap bounds and 4 KiB physic
 
 ## `EL0` Syscall ABI (`SVC #0`)
 
-The AArch64 syscall convention uses `x8` for the syscall number, `x0`–`x2` for arguments, and `x0` for the return value or negative errno such as `-9` `EBADF`, `-14` `EFAULT`, or `-38` `ENOSYS`. The kernel returns `-EFAULT` if the buffer pointer or its saturated exclusive end reaches `0x0000_0080_0000_0000`. This rejects higher-half kernel addresses and arithmetic overflow before any translation probe. Under the active `TTBR0_EL1`, the kernel validates each spanned 4 KiB page with hardware `AT S1E0R` before reading it and `AT S1E0W` before writing it. Each process starts with `fd 0` for console input and `fd 1` and `fd 2` for console output.
+The AArch64 syscall convention uses `x8` for the syscall number, `x0`–`x2` for arguments, and `x0` for the return value or negative errno such as `-9` `EBADF`, `-14` `EFAULT`, or `-38` `ENOSYS`. The kernel returns `-EFAULT` if the buffer pointer or its saturated exclusive end reaches `0x0000_0080_0000_0000`. This rejects higher-half kernel addresses and arithmetic overflow before any translation probe. Under the active `TTBR0_EL1`, the kernel validates each spanned 4 KiB page with hardware `AT S1E0R` before reading it and `AT S1E0W` before writing it. Processes launched by the kernel shell start with `fd 0` for console input and `fd 1` and `fd 2` for console output. EL0 children receive a clone of their parent's descriptor table.
 
 | Number (`x8`) | Name | Arguments | Behavior |
 | --- | --- | --- | --- |
@@ -78,11 +81,13 @@ The AArch64 syscall convention uses `x8` for the syscall number, `x0`–`x2` for
 | `200` | `SYS_SLEEP_MS` | `x0=ms` | Sleeps the calling thread for `ms` milliseconds on the 100 Hz timer. Returns `0`. |
 | `201` | `SYS_OPEN` | `x0=path_ptr`, `x1=path_len`, `x2=flags` | Opens an AegisFS file by its UTF-8 path. Returns a descriptor or negative errno. |
 | `202` | `SYS_PIPE` | `x0=pair_ptr` | Writes the read and write descriptors, in that order, to a user array of two `u32` values. Returns `0` or negative errno. |
-| `203` | `SYS_SPAWN` | `x0=path_ptr`, `x1=path_len` | Starts a child `EL0` ELF from a UTF-8 path. Returns its PID or negative errno. |
+| `203` | `SYS_SPAWN` | `x0=path_ptr`, `x1=path_len` | Starts a child `EL0` ELF from a UTF-8 path with a copy of the caller's descriptor table. Returns its PID or negative errno. |
 | `204` | `SYS_WAITPID` | `x0=pid` | Waits for the specified child process. Returns its signed exit status or negative errno. |
 | `205` | `SYS_UPTIME_MS` | — | Returns elapsed uptime in milliseconds. |
 | `206` | `SYS_UNLINK` | `x0=path_ptr`, `x1=path_len` | Removes an AegisFS file. Returns `0` or negative errno such as `-2` (`ENOENT`). |
 | `207` | `SYS_FSINFO` | `x0=stats_ptr` | Writes five `u32` counters for total, used, and free sectors, then active and maximum files. Returns `0` or negative errno. |
+| `208` | `SYS_DUP2` | `x0=oldfd`, `x1=newfd` | Clones an open descriptor into `newfd`, closing the destination first when the descriptors differ. Returns `newfd` or `-9` (`EBADF`). |
+| `209` | `SYS_GETRANDOM` | `x0=buf_ptr`, `x1=len` | Writes up to 256 bytes of VirtIO-RNG entropy to the validated buffer. Returns the count or negative errno, including `-19` (`ENODEV`) when the device is unavailable. |
 
 Open access modes are `O_RDONLY = 0`, `O_WRONLY = 1`, and `O_RDWR = 2`. Combine an access mode with `O_CREAT = 0x40` to create a missing file, `O_TRUNC = 0x200` to truncate a file opened for writing, or `O_APPEND = 0x400` to write at the current end of file. Successful file reads and writes advance the descriptor offset. Access violations return `-9` (`EBADF`).
 
@@ -96,11 +101,21 @@ brew install qemu
 cargo run
 ```
 
-`cargo run` automatically compiles `hello.elf` and `sh.elf` at `0x0040_0000`, packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale, and boots the debug image on QEMU `virt` with 4 Cortex-A72 CPUs (`-smp 4`), 128 MiB of RAM, and a modern `virtio-blk` drive. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
+`cargo run` compiles `hello.elf`, `sh.elf`, and `wc.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, and VirtIO-RNG. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
 
 Build an optimized image with `cargo build --release`. The ELF binary is written to `target/aarch64-unknown-none/release/aegis`.
 
-Run the automated QEMU regression suite to verify debug and release builds, v0.7.0 higher-half telemetry, 4-core SMP bring-up, the 3-level page table lifecycle, concurrent `exec-stress 4`, and missing-file recovery. The suite checks AegisFS persistence across boots, `EL0` file creation, truncation, append and removal, child execution, pipe data and EOF, and zero used PMM frames immediately before halt.
+With an existing AegisFS `disk.img`, boot the optimized image directly with QEMU.
+
+```sh
+qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M \
+  -nographic -serial mon:stdio -global virtio-mmio.force-legacy=false \
+  -drive file=disk.img,if=none,format=raw,cache=writethrough,id=hd0 \
+  -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
+  -kernel target/aarch64-unknown-none/release/aegis
+```
+
+The QEMU regression suite builds both profiles and checks v0.8.0 higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, child execution, and pipe EOF. It also checks entropy in both shells, multi-stage pipelines, file redirection, and zero used PMM frames before halt.
 
 ```sh
 ./scripts/test-qemu.sh
@@ -118,6 +133,7 @@ Run the automated QEMU regression suite to verify debug and release builds, v0.7
 | `meminfo` | Shows 4 KiB PMM frame pool bounds, total/used/free frames, and kernel heap statistics. |
 | `ps` | Lists kernel thread IDs, states, assigned `CPU` (`-` when not running), and names. |
 | `blkinfo` | Shows the attached `virtio-blk` slot, MMIO base address, sector count, and capacity. |
+| `rand [N]` | Prints 64-bit entropy words in hexadecimal. Defaults to 4 and clamps `N` to 1–16. Also available at `sh>`. |
 | `fsinfo` | Shows AegisFS sector usage and file counts. Also available at `sh>`. |
 | `ls` | Lists AegisFS files and their sizes on `disk.img`. |
 | `cat <file>` | Prints the contents of an AegisFS file. Also available at `sh>`. |
@@ -134,4 +150,17 @@ Run the automated QEMU regression suite to verify debug and release builds, v0.7
 | `reboot` | Restarts the guest via PSCI `SYSTEM_RESET`. |
 | `halt` | Powers off the guest via PSCI `SYSTEM_OFF`. |
 
-At `sh>`, `help` lists `fsinfo`, `cat <file>`, `touch <file>`, `write <file> <text>`, `append <file> <text>`, `rm <file>`, `echo <text>`, `uptime`, `run <file>`, `pipetest`, and `exit [code]`. `run hello.elf` starts a child process, and `pipetest` checks a pipe round trip and EOF. An omitted exit code defaults to `0`.
+At `sh>`, use `help` to list built-ins and syntax. Run ELF files by name, such as `hello.elf`, or use `run <file>` to also show the child's exit status. `pipetest` checks a pipe round trip and EOF. An omitted exit code defaults to `0`.
+
+Use `|` to connect stages, `<` to read from a file, `>` to create or truncate an output file, and `>>` to append. Built-ins and ELF programs can share a pipeline. `cat` reads standard input when the pipeline or a redirection supplies it. Pipeline length depends on the available kernel process and scheduler slots.
+
+```text
+sh> echo one two three | wc.elf
+1 3 14
+sh> cat motd.txt | cat | wc.elf > wc.out
+sh> wc.elf < motd.txt
+1 3 18
+sh> echo first > notes.txt
+sh> echo second >> notes.txt
+sh> rand 2
+```
