@@ -11,6 +11,7 @@ pub(crate) const EBADF: i64 = -9;
 pub(crate) const FILE_NAME_SIZE: usize = 48;
 const FIRST_DYNAMIC_FD: usize = 3;
 
+#[derive(Clone)]
 pub enum FdKind {
     ConsoleIn,
     ConsoleOut,
@@ -37,6 +38,26 @@ impl FdTable {
         entries[1] = Some(FdKind::ConsoleOut);
         entries[2] = Some(FdKind::ConsoleOut);
         Self { entries }
+    }
+
+    pub fn clone_table(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+        }
+    }
+
+    pub fn dup2(&mut self, oldfd: usize, newfd: usize) -> Result<usize, i64> {
+        if oldfd >= MAX_FDS || newfd >= MAX_FDS || self.entries[oldfd].is_none() {
+            return Err(EBADF);
+        }
+        if oldfd == newfd {
+            return Ok(newfd);
+        }
+        if self.entries[newfd].is_some() {
+            self.close(newfd)?;
+        }
+        self.entries[newfd] = self.entries[oldfd].clone();
+        Ok(newfd)
     }
 
     pub fn alloc(&mut self, kind: FdKind) -> Option<usize> {
