@@ -17,6 +17,8 @@ const SYS_WAITPID: u64 = 204;
 const SYS_UPTIME_MS: u64 = 205;
 const SYS_UNLINK: u64 = 206;
 const SYS_FSINFO: u64 = 207; // x0 points to five u32 filesystem counters.
+const SYS_DUP2: u64 = 208;
+const SYS_GETRANDOM: u64 = 209;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -203,6 +205,20 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
             0
         }
         SYS_CLOSE => crate::user::sys_close(x0),
+        SYS_DUP2 => crate::user::sys_dup2(x0, x1),
+        SYS_GETRANDOM => {
+            let len = x1.min(256);
+            if !user_ptr_writable(x0, len) {
+                return EFAULT;
+            }
+            let buf = if len == 0 {
+                &mut []
+            } else {
+                // SAFETY: The caller owns all validated writable pages for the call.
+                unsafe { core::slice::from_raw_parts_mut(x0 as *mut u8, len) }
+            };
+            crate::user::sys_getrandom(buf)
+        }
         SYS_PIPE => {
             if !user_ptr_writable(x0, size_of::<[u32; 2]>()) {
                 return EFAULT;
