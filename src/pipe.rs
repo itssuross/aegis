@@ -68,16 +68,20 @@ impl PipeHandle {
 
 impl Clone for PipeEnd {
     fn clone(&self) -> Self {
-        let mut state = self.pipe.state.lock();
-        if self.readable {
-            state.readers += 1;
-        } else {
-            state.writers += 1;
-        }
-        Self {
-            pipe: self.pipe,
-            readable: self.readable,
-        }
+        clone_end(self)
+    }
+}
+
+pub fn clone_end(end: &PipeEnd) -> PipeEnd {
+    let mut state = end.pipe.state.lock();
+    if end.readable {
+        state.readers += 1;
+    } else {
+        state.writers += 1;
+    }
+    PipeEnd {
+        pipe: end.pipe,
+        readable: end.readable,
     }
 }
 
