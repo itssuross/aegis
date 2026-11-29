@@ -318,11 +318,8 @@ fn execute(line: &str) {
                     Err(error) => kprintln!("exec: {}", error),
                 }
             } else {
-                match fs::read_file(path) {
-                    Ok(bytes) => match crate::user::exec_elf(&bytes) {
-                        Ok(code) => kprintln!("[exec] exited with code {}", code),
-                        Err(error) => kprintln!("exec: {}", error),
-                    },
+                match crate::user::exec_elf(path) {
+                    Ok(code) => kprintln!("[exec] exited with code {}", code),
                     Err(error) => kprintln!("exec: {}", error),
                 }
             }
