@@ -3,6 +3,7 @@ use crate::sync::IrqSpinLock;
 
 pub const PIPE_BUF_SIZE: usize = 1024;
 const MAX_PIPES: usize = 16;
+const EINTR: i64 = -4;
 const EBADF: i64 = -9;
 const EPIPE: i64 = -32;
 
@@ -128,11 +129,12 @@ pub fn read(end: &PipeEnd, dst: &mut [u8]) -> Result<usize, i64> {
             return Ok(0);
         }
         drop(state);
-        // WaitQueue takes the scheduler lock before the state lock in the predicate.
-        pipe.read_wait.wait_until(|| {
+        if !pipe.read_wait.wait_until(|| {
             let state = pipe.state.lock();
             state.len != 0 || state.writers == 0
-        });
+        }) {
+            return Err(EINTR);
+        }
     }
 }
 
@@ -162,10 +164,12 @@ pub fn write(end: &PipeEnd, src: &[u8]) -> Result<usize, i64> {
             return Ok(count);
         }
         drop(state);
-        pipe.write_wait.wait_until(|| {
+        if !pipe.write_wait.wait_until(|| {
             let state = pipe.state.lock();
             state.len != PIPE_BUF_SIZE || state.readers == 0
-        });
+        }) {
+            return Err(EINTR);
+        }
     }
 }
 
