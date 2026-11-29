@@ -76,6 +76,7 @@ fn execute(line: &str) {
             kprintln!("  meminfo         Show 4 KiB physical frame and kernel heap stats");
             kprintln!("  ps              List active kernel threads");
             kprintln!("  blkinfo         Show virtio-blk device slot, MMIO base, and capacity");
+            kprintln!("  rand [N]        Print N random 64-bit words (1..=16, default 4)");
             kprintln!("  fsinfo          Show AegisFS sector and file counts");
             kprintln!("  ls              List files");
             kprintln!("  cat <file>      Show file contents");
@@ -200,6 +201,26 @@ fn execute(line: &str) {
                 kprintln!("blkinfo: no virtio-blk device attached");
             }
         },
+        "rand" => {
+            let count = match (arg, extra) {
+                (None, None) => Some(4),
+                (Some(raw), None) => raw.parse::<usize>().ok().map(|n| n.clamp(1, 16)),
+                _ => None,
+            };
+            let Some(count) = count else {
+                kprintln!("usage: rand [N]");
+                return;
+            };
+            for _ in 0..count {
+                match crate::rng::next_u64() {
+                    Ok(value) => kprintln!("0x{:016x}", value),
+                    Err(error) => {
+                        kprintln!("rand: {}", error);
+                        break;
+                    }
+                }
+            }
+        }
         "fsinfo" => {
             if arg.is_some() {
                 kprintln!("usage: fsinfo");
