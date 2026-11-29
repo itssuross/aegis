@@ -70,6 +70,8 @@ struct Thread {
     pub ttbr0: u64,
     state: ThreadState,
     wake_tick_ms: Option<u64>,
+    waiting_on: Option<&'static WaitQueue>,
+    interrupted: bool,
     context: CpuContext,
     #[expect(dead_code, reason = "owns the stack backing the saved context")]
     stack: Option<Box<[u128; 1024]>>,
@@ -178,6 +180,8 @@ pub fn init() {
                 ThreadState::Ready
             },
             wake_tick_ms: None,
+            waiting_on: None,
+            interrupted: false,
             context: CpuContext::default(),
             stack: None,
         });
@@ -250,6 +254,8 @@ fn spawn_raw(name: &'static str, entry_addr: u64, arg: usize, ttbr0: u64) -> Opt
         ttbr0,
         state: ThreadState::Ready,
         wake_tick_ms: None,
+        waiting_on: None,
+        interrupted: false,
         context,
         stack: Some(stack),
     });
@@ -331,6 +337,30 @@ pub fn yield_now() {
 fn mark_ready(thread: &mut Thread) {
     thread.state = ThreadState::Ready;
     thread.wake_tick_ms = None;
+    thread.waiting_on = None;
+}
+
+#[allow(dead_code, reason = "used for EL0 signal delivery")]
+pub fn interrupt(tid: usize, is_target: impl FnOnce() -> bool) {
+    let mut guard = SchedulerGuard::lock();
+    let Some(thread) = guard.state().threads.get_mut(tid).and_then(Option::as_mut) else {
+        return;
+    };
+    if thread.state == ThreadState::Finished || !is_target() {
+        return;
+    }
+    thread.interrupted = true;
+    if thread.state == ThreadState::Blocked {
+        if let Some(queue) = thread.waiting_on {
+            let mut waiters = queue.waiters.lock();
+            let index = waiters
+                .iter()
+                .position(|&waiter| waiter == Some(tid))
+                .expect("blocked thread missing from its wait queue");
+            WaitQueue::remove_waiter(&mut waiters, index);
+        }
+        mark_ready(thread);
+    }
 }
 
 pub struct WaitQueue {
@@ -344,15 +374,19 @@ impl WaitQueue {
         }
     }
 
-    pub fn wait_until<F: FnMut() -> bool>(&self, mut cond: F) {
+    pub fn wait_until<F: FnMut() -> bool>(&'static self, mut cond: F) -> bool {
         loop {
             let mut guard = SchedulerGuard::lock();
-            let tid = guard.state().current[smp::cpu_id()];
-            // Waiters and wakers acquire the scheduler lock before the queue lock.
+            let scheduler = guard.state();
+            let tid = scheduler.current[smp::cpu_id()];
+            let thread = scheduler.threads[tid].as_mut().unwrap();
+            if thread.interrupted {
+                return false;
+            }
             {
                 let mut waiters = self.waiters.lock();
                 if cond() {
-                    return;
+                    return true;
                 }
                 if tid >= MAX_CPUS {
                     let slot = waiters
@@ -360,6 +394,7 @@ impl WaitQueue {
                         .find(|slot| slot.is_none())
                         .expect("wait queue full");
                     *slot = Some(tid);
+                    thread.waiting_on = Some(self);
                 }
             }
             schedule(
@@ -400,9 +435,9 @@ pub fn sleep_ms(ms: u64) {
     let mut guard = SchedulerGuard::lock();
     let scheduler = guard.state();
     let tid = scheduler.current[smp::cpu_id()];
-    if tid >= MAX_CPUS {
-        scheduler.threads[tid].as_mut().unwrap().wake_tick_ms =
-            Some(crate::timer::uptime_ms().saturating_add(ms));
+    let thread = scheduler.threads[tid].as_mut().unwrap();
+    if tid >= MAX_CPUS && !thread.interrupted {
+        thread.wake_tick_ms = Some(crate::timer::uptime_ms().saturating_add(ms));
         schedule(guard, ThreadState::Blocked);
     }
 }
