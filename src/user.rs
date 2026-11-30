@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use crate::fd::{
     EBADF, FILE_NAME_SIZE, FdKind, FdTable, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
-use crate::mmu::{PageFlags, PageTable};
+use crate::mmu::{PROT_EXEC, PROT_READ, PROT_WRITE, PageFlags, PageTable};
 use crate::pipe::{self, PipeHandle};
 use crate::platform::{PAGE_SIZE, phys_to_virt};
 use crate::scheduler::WaitQueue;
@@ -27,6 +27,9 @@ const USER_VA_BASE: usize = 0x0040_0000;
 const USER_STACK_GUARD: usize = 0x007F_E000; // 4 KiB unmapped guard page
 const USER_STACK_BASE: usize = 0x007F_F000;
 const USER_STACK_TOP: usize = 0x0080_0000;
+const USER_MMAP_BASE: usize = 0x0100_0000;
+const USER_MMAP_LIMIT: usize = 0x1000_0000;
+const MAX_MMAP_PAGES_PER_PROC: usize = 64;
 const MAX_PROCS: usize = 16;
 const EXIT_HISTORY_LEN: usize = 32;
 pub(crate) const MAX_ARGS: usize = 16;
@@ -52,6 +55,7 @@ const ERANGE: i64 = -34;
 
 const _: () = assert!(USER_STACK_GUARD + PAGE_SIZE == USER_STACK_BASE);
 const _: () = assert!(USER_STACK_BASE + PAGE_SIZE == USER_STACK_TOP);
+const _: () = assert!((USER_MMAP_LIMIT - 1) / PAGE_SIZE <= u16::MAX as usize);
 
 static NEXT_ASID: AtomicU16 = AtomicU16::new(1);
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
@@ -70,6 +74,8 @@ struct UserAddressSpace {
     asid: u16,
     pt: Option<PageTable>,
     frames: Vec<usize>,
+    mmap_pages: [u16; MAX_MMAP_PAGES_PER_PROC],
+    mmap_page_count: usize,
 }
 
 impl UserAddressSpace {
@@ -77,10 +83,111 @@ impl UserAddressSpace {
         let root = self.pt.as_ref().expect("page table missing").root_phys() as u64;
         ((self.asid as u64) << 48) | root
     }
+
+    fn mmap_range(&self, hint: usize, count: usize) -> Option<(usize, usize)> {
+        let pages = &self.mmap_pages[..self.mmap_page_count];
+        if hint != 0 && hint + count <= USER_MMAP_LIMIT / PAGE_SIZE {
+            let index = pages.partition_point(|&page| usize::from(page) < hint);
+            if pages
+                .get(index)
+                .is_none_or(|&page| usize::from(page) >= hint + count)
+            {
+                return Some((hint, index));
+            }
+        }
+
+        let mut start = USER_MMAP_BASE / PAGE_SIZE;
+        for (index, &page) in pages.iter().enumerate() {
+            let page = usize::from(page);
+            if start + count <= page {
+                return Some((start, index));
+            }
+            start = page + 1;
+        }
+        (start + count <= USER_MMAP_LIMIT / PAGE_SIZE).then_some((start, pages.len()))
+    }
+
+    fn mmap(&mut self, hint: usize, count: usize, prot: u32) -> i64 {
+        if count > MAX_MMAP_PAGES_PER_PROC - self.mmap_page_count {
+            return ENOMEM;
+        }
+        let Some((start, index)) = self.mmap_range(hint, count) else {
+            return ENOMEM;
+        };
+        let pt = self.pt.as_mut().expect("page table missing");
+        let end = start + count;
+        for page in start..end {
+            if map_mmap_page(pt, page, prot).is_err() {
+                for mapped in start..page {
+                    free_mmap_page(pt, self.asid, mapped);
+                }
+                return ENOMEM;
+            }
+        }
+
+        self.mmap_pages
+            .copy_within(index..self.mmap_page_count, index + count);
+        for (slot, page) in self.mmap_pages[index..index + count]
+            .iter_mut()
+            .zip(start..end)
+        {
+            *slot = page as u16;
+        }
+        self.mmap_page_count += count;
+        crate::mmu::flush_asid(self.asid);
+        if prot & PROT_EXEC != 0 {
+            sync_user_code();
+        }
+        (start * PAGE_SIZE) as i64
+    }
+
+    fn munmap(&mut self, start: usize, count: usize) -> i64 {
+        let pages = &self.mmap_pages[..self.mmap_page_count];
+        let Ok(index) = pages.binary_search(&(start as u16)) else {
+            return EINVAL;
+        };
+        let end_index = index + count;
+        if pages.get(end_index - 1).map(|&page| usize::from(page)) != Some(start + count - 1) {
+            return EINVAL;
+        }
+
+        let pt = self.pt.as_mut().expect("page table missing");
+        for page in start..start + count {
+            free_mmap_page(pt, self.asid, page);
+        }
+        self.mmap_pages
+            .copy_within(end_index..self.mmap_page_count, index);
+        self.mmap_page_count -= count;
+        0
+    }
+}
+
+fn map_mmap_page(pt: &mut PageTable, page: usize, prot: u32) -> Result<(), &'static str> {
+    let phys = crate::pmm::alloc_frame().ok_or("user: out of physical memory")?;
+    if let Err(err) = pt.map_user_4k(page * PAGE_SIZE, phys, prot) {
+        crate::pmm::free_frame(phys);
+        return Err(err);
+    }
+    if prot & PROT_EXEC != 0 {
+        clean_user_code(phys);
+    }
+    Ok(())
+}
+
+fn free_mmap_page(pt: &mut PageTable, asid: u16, page: usize) {
+    let phys = pt
+        .unmap_4k_asid(page * PAGE_SIZE, asid)
+        .expect("tracked mmap page missing");
+    crate::pmm::free_frame(phys);
 }
 
 impl Drop for UserAddressSpace {
     fn drop(&mut self) {
+        if let Some(pt) = &mut self.pt {
+            for &page in &self.mmap_pages[..self.mmap_page_count] {
+                free_mmap_page(pt, self.asid, usize::from(page));
+            }
+        }
         if self.asid != 0 {
             crate::mmu::flush_asid(self.asid);
         }
@@ -583,6 +690,8 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'st
         asid: 0,
         pt: Some(pt),
         frames: Vec::new(),
+        mmap_pages: [0; MAX_MMAP_PAGES_PER_PROC],
+        mmap_page_count: 0,
     };
 
     let page_mask = !(PAGE_SIZE - 1);
@@ -655,15 +764,7 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'st
             PageFlags::UserRo
         };
         if flags == PageFlags::UserRx {
-            let page_virt = phys_to_virt(phys);
-            let mut line = page_virt;
-            while line < page_virt + PAGE_SIZE {
-                // SAFETY: `line` is a 64-byte aligned address in the direct map of an owned frame.
-                unsafe {
-                    asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
-                }
-                line += 64;
-            }
+            clean_user_code(phys);
         }
         pt.map_4k(va_page, phys, flags)?;
     }
@@ -676,6 +777,21 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'st
         PageFlags::UserRw,
     )?;
 
+    sync_user_code();
+    Ok((addr_space, entry, stack_phys))
+}
+
+fn clean_user_code(phys: usize) {
+    let page_virt = phys_to_virt(phys);
+    for line in (page_virt..page_virt + PAGE_SIZE).step_by(64) {
+        // SAFETY: `line` is a 64-byte aligned address in the direct map of an owned frame.
+        unsafe {
+            asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
+        }
+    }
+}
+
+fn sync_user_code() {
     // SAFETY: Ensures PTE and code writes are visible and invalidates stale I-cache lines across SMP cores.
     unsafe {
         asm!(
@@ -686,8 +802,6 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'st
             options(nostack, preserves_flags),
         );
     }
-
-    Ok((addr_space, entry, stack_phys))
 }
 
 fn validate_args(args: &[&str]) -> Result<(), &'static str> {
@@ -944,6 +1058,70 @@ fn with_current_fds<T>(op: impl FnOnce(&mut FdTable) -> Result<T, i64>) -> Resul
         .expect("missing current process")
         .fds = Some(fds);
     result
+}
+
+pub fn sys_mmap(addr_hint: usize, len: usize, prot: u32) -> i64 {
+    if len == 0
+        || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+        || (addr_hint != 0
+            && (addr_hint % PAGE_SIZE != 0
+                || !(USER_MMAP_BASE..USER_MMAP_LIMIT).contains(&addr_hint)))
+    {
+        return EINVAL;
+    }
+    let tid = crate::scheduler::current_tid();
+    let mut table = PROCESSES.lock();
+    let Some(space) = table.by_tid(tid).and_then(|proc| proc.addr_space.as_mut()) else {
+        return ESRCH;
+    };
+    space.mmap(addr_hint / PAGE_SIZE, len.div_ceil(PAGE_SIZE), prot)
+}
+
+pub fn sys_munmap(addr: usize, len: usize) -> i64 {
+    if addr % PAGE_SIZE != 0 || !(USER_MMAP_BASE..USER_MMAP_LIMIT).contains(&addr) || len == 0 {
+        return EINVAL;
+    }
+    let count = len.div_ceil(PAGE_SIZE);
+    if count > (USER_MMAP_LIMIT - addr) / PAGE_SIZE {
+        return EINVAL;
+    }
+
+    let tid = crate::scheduler::current_tid();
+    let mut table = PROCESSES.lock();
+    let Some(space) = table.by_tid(tid).and_then(|proc| proc.addr_space.as_mut()) else {
+        return ESRCH;
+    };
+    space.munmap(addr / PAGE_SIZE, count)
+}
+
+pub fn sys_getpid() -> i64 {
+    let tid = crate::scheduler::current_tid();
+    PROCESSES
+        .lock()
+        .by_tid(tid)
+        .map_or(ESRCH, |proc| proc.pid as i64)
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct SysInfo {
+    pub uptime_ms: u64,
+    pub total_frames: u64,
+    pub free_frames: u64,
+    pub used_frames: u64,
+    pub online_cpus: u64,
+}
+
+pub fn sys_sysinfo(out: &mut SysInfo) -> i64 {
+    let stats = crate::pmm::stats();
+    *out = SysInfo {
+        uptime_ms: crate::timer::uptime_ms(),
+        total_frames: stats.total_frames as u64,
+        free_frames: stats.free_frames as u64,
+        used_frames: stats.used_frames as u64,
+        online_cpus: crate::smp::online_cpus() as u64,
+    };
+    0
 }
 
 pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
