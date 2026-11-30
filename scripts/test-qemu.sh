@@ -132,6 +132,9 @@ boot_two() {
     shell_prompt=1
     for cmd in \
         "help" \
+        "pid" \
+        "free.elf" \
+        "memtest.elf" \
         "echo hello from el0 shell" \
         "cat motd.txt" \
         "ls.elf" \
@@ -261,7 +264,9 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-assert_line "Aegis v0.9.0 (aarch64-unknown-none)"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.10.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.10.0 from info"
+fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
 assert_contains "0 frames leaked"
@@ -297,13 +302,35 @@ assert_shell_line() {
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
 for command in "help" "echo <text>" "fsinfo" "ls" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
-    "uptime" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
+    "uptime" "pid" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
     "pipetest" "exit [code]" "cmd1 | cmd2"; do
     assert_shell_line "$command"
 done
+pid=$(command_output "sh> pid")
+if ! printf '%s\n' "$pid" | grep -Exq '\[sh\] pid=[1-9][0-9]*'; then
+    fail "expected a positive process ID from pid"
+fi
+if ! command_output "sh> free.elf" | awk '
+    NR <= 3 {
+        if ($0 !~ /^(total|used|free): [0-9]+ frames \([0-9]+ KiB\)$/ || substr($4, 2) != $2 * 4) {
+            bad = 1
+        }
+        label[NR] = $1
+        frames[NR] = $2
+    }
+    NR == 4 && $0 != "cpus: 4 online" { bad = 1 }
+    NR == 5 && $0 !~ /^uptime: [0-9]+ ms$/ { bad = 1 }
+    END {
+        exit (bad || NR != 5 || label[1] != "total:" || label[2] != "used:" ||
+            label[3] != "free:" || frames[1] != frames[2] + frames[3])
+    }
+'; then
+    fail "expected frame counts, 4 online CPUs, and uptime from free.elf"
+fi
+assert_command_output "sh> memtest.elf" "[memtest] ok"
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 9/32 files$'; then
+if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 11/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -321,7 +348,7 @@ assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
 listing=$(command_output "sh> ls.elf")
-for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf; do
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf; do
     if ! printf '%s\n' "$listing" | awk -v name="$file" '
         $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
         END { exit !found }
@@ -364,7 +391,7 @@ post_shell_meminfo=$(awk '
     in_meminfo && /^aegis> / { exit }
 ' "$log")
 if ! printf '%s\n' "$post_shell_meminfo" | grep -Eq '^ *used *: *0 frames$'; then
-    echo "FAIL: expected 0 used PMM frames after exec sh.elf" >&2
+    echo "FAIL: expected 0 used PMM frames after memtest.elf and sh.elf exited" >&2
     cat "$log" >&2
     exit 1
 fi
@@ -373,4 +400,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, and Ctrl-C"
+echo "PASS: AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
