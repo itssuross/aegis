@@ -20,6 +20,7 @@ const SYS_DUP2: u64 = 208;
 const SYS_GETRANDOM: u64 = 209;
 const SYS_KILL: u64 = 210;
 const SYS_READDIR: u64 = 211;
+const SYS_GETPID: u64 = 214;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -141,6 +142,11 @@ fn sys_waitpid(pid: usize) -> i64 {
 fn sys_uptime_ms() -> u64 {
     // SAFETY: This syscall takes no arguments.
     unsafe { syscall(SYS_UPTIME_MS, 0, 0, 0, 0) as u64 }
+}
+
+fn sys_getpid() -> i64 {
+    // SAFETY: SYS_GETPID takes no arguments.
+    unsafe { syscall(SYS_GETPID, 0, 0, 0, 0) }
 }
 
 fn sys_exit(code: i32) -> ! {
@@ -420,7 +426,7 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         "help" => print(concat!(
             "help\necho <text>\nfsinfo\nls\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
-            "uptime\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
+            "uptime\npid\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
             "<file.elf> [args ...]\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
         )),
         "echo" => {
@@ -459,6 +465,14 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         }
         "uptime" => {
             let _ = writeln!(Output(STDOUT), "uptime: {} ms", sys_uptime_ms());
+        }
+        "pid" => {
+            let pid = sys_getpid();
+            if pid < 0 {
+                let _ = writeln!(Output(STDERR), "pid: cannot get process ID ({pid})");
+            } else {
+                let _ = writeln!(Output(STDOUT), "[sh] pid={pid}");
+            }
         }
         "rand" => rand(arg),
         "run" if arg.is_empty() => print("usage: run <file> [args ...]\n"),
