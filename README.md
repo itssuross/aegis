@@ -1,10 +1,11 @@
-# Aegis v0.9.0
+# Aegis v0.10.0
 
 ## Overview & Design Constraints
 
 Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on QEMU's `virt` machine. It runs across 4 Cortex-A72 SMP cores at `EL1`, exposes an interactive shell over the PL011 serial console, and executes concurrent, isolated `EL0` ELF64 user programs with per-process 4 KiB virtual address spaces.
 
-- **v0.9.0** initializes `argc` and `argv` for EL0 programs and forwards arguments through `SYS_SPAWN`. `SYS_KILL` (210) supports SIGINT and SIGKILL, and Ctrl-C interrupts the foreground child while keeping the interactive shell alive. `SYS_READDIR` (211) enumerates active AegisFS entries.
+- **v0.10.0** adds dynamic `EL0` page allocation with `SYS_MMAP` and `SYS_MUNMAP`. Process teardown reclaims mappings left live at exit. `SYS_SYSINFO` supplies memory, CPU, and uptime telemetry to `free.elf`. `memtest.elf` verifies mapping and unmapping, and the `sh.elf` built-in `pid` prints the caller's process ID via `SYS_GETPID`.
+- The kernel initializes `argc` and `argv` for EL0 programs and forwards arguments through `SYS_SPAWN`. `SYS_KILL` (210) supports SIGINT and SIGKILL, and Ctrl-C interrupts the foreground child while keeping the interactive shell alive. `SYS_READDIR` (211) enumerates active AegisFS entries.
 - The EL0 shell runs standalone `echo.elf`, `cat.elf`, `ls.elf`, and `wc.elf` with pipelines and file redirection. Children inherit descriptors through table cloning with reference-counted pipe endpoints. `SYS_DUP2` (208) redirects descriptors, and `SYS_GETRANDOM` (209) provides SMP-safe VirtIO-RNG entropy to commands such as `rand`.
 - AegisFS (`AEGISFS1`) persists files on a writable 256 KiB VirtIO block image. The block driver serializes `VIRTIO_BLK_T_OUT` requests across cores. AegisFS stores file data in contiguous extents, grows them in eight-sector increments, and writes directory updates back to the disk.
 - The kernel links at `0xFFFF_FF80_4008_0000` in `TTBR1_EL1` and maps RAM and MMIO linearly with `PHYS_OFFSET = 0xFFFF_FF80_0000_0000`. Per-process `TTBR0_EL1` tables carry only lower-half `EL0` mappings with 16-bit ASIDs, saving the L2 frame previously needed for the kernel RAM identity map. Syscall buffer validation bounds-checks the start and end before probing each page with `AT S1E0R` or `AT S1E0W`.
@@ -23,11 +24,11 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/platform.rs`](src/platform.rs) | Defines physical RAM and MMIO addresses, `PAGE_SIZE`, `PHYS_OFFSET`, and the `phys_to_virt` and `virt_to_phys` direct-map conversions. |
 | [`src/pmm.rs`](src/pmm.rs) | Tracks 4 KiB physical frames in a locked bitmap from the physical address of `__heap_end` to `0x4800_0000`. Returns physical frame addresses and zeroes frames through their higher-half aliases. |
 | [`src/smp.rs`](src/smp.rs) | Brings up secondary cores via PSCI `CPU_ON` (`hvc #0`), manages `TPIDR_EL1`-backed `CpuLocal` per-core state and counters, and tracks online CPUs. |
-| [`src/mmu.rs`](src/mmu.rs) | Configures 4 KiB granules, 39-bit VA ranges, and 16-bit ASIDs. Owns the shared higher-half `TTBR1_EL1` map and temporary boot identity map, switches kernel threads to an empty `TTBR0_EL1`, and provides three-level user-only page tables and cross-core ASID invalidation. |
+| [`src/mmu.rs`](src/mmu.rs) | Configures 4 KiB granules, 39-bit VA ranges, and 16-bit ASIDs. Owns the shared higher-half `TTBR1_EL1` map and temporary boot identity map, and switches kernel threads to an empty `TTBR0_EL1`. Provides three-level user page tables with protection flags. `unmap_4k_asid` invalidates the page translation across cores for the specified ASID and reclaims empty L3 and L2 tables. |
 | [`src/allocator.rs`](src/allocator.rs) | Implements the global heap allocator with an address-ordered free list, block coalescing, and allocation statistics. |
 | [`src/sync.rs`](src/sync.rs) | Provides IRQ-safe `IrqSpinLock` synchronization and interrupt save/restore helpers. |
 | [`src/exceptions.S`](src/exceptions.S) | Defines the EL1 and EL0 exception vectors, saves and restores exception frames, and enters EL0 with `argc` in `x0` and `argv` in `x1`. |
-| [`src/exceptions.rs`](src/exceptions.rs) | Dispatches timer and UART interrupts and `EL0` syscalls. Validates `SYS_SPAWN` argument pairs and `SYS_READDIR` output buffers with `AT S1E0R` and `AT S1E0W`. Delivers pending signals at EL0 exception return. |
+| [`src/exceptions.rs`](src/exceptions.rs) | Dispatches timer and UART interrupts and `EL0` syscalls, including `SYS_MMAP`, `SYS_MUNMAP`, `SYS_GETPID`, and `SYS_SYSINFO`. Uses `AT S1E0R` and `AT S1E0W` to validate user buffers, including the `SysInfo` destination. Delivers pending signals at EL0 exception return. |
 | [`src/gic.rs`](src/gic.rs) | Configures the GICv2 distributor (routing UART0 SPI to Core 0), initializes banked per-core CPU interfaces and timer PPIs, and acknowledges and completes interrupts. |
 | [`src/timer.rs`](src/timer.rs) | Programs each core's EL1 physical timer for 100 Hz ticks, updates per-core tick and idle counters, and tracks global millisecond uptime on Core 0. |
 | [`src/scheduler.rs`](src/scheduler.rs) | Manages kernel and `EL0` threads across all 4 SMP cores with per-core idle threads, per-task `TTBR0_EL1` switching, `spawn_with_ttbr0`, `join`, sleep timers, `WaitQueue` blocking, and IRQ-safe preemptive round-robin scheduling. |
@@ -39,14 +40,16 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/fs.rs`](src/fs.rs) | Mounts AegisFS (`AEGISFS1`), manages directory sectors and contiguous file extents, and provides indexed enumeration of active files through `entry_at`. |
 | [`src/fd.rs`](src/fd.rs) | Manages console, AegisFS, and pipe descriptors. Implements `dup2` and table cloning, copying each file's access flags and current byte offset. |
 | [`src/pipe.rs`](src/pipe.rs) | Implements SMP-safe IPC with bounded 1024-byte ring buffers, blocking reads and writes, and reference-counted endpoint cloning. Readers see EOF after the last writer closes. Writers receive `EPIPE` after the last reader closes. |
-| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X`, and an unmapped stack guard. Builds the initial argument stack, clones descriptors on spawn, tracks the foreground process, and tears down processes on exit or signal. |
+| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X` ELF mappings, and an unmapped stack guard. Builds the initial argument stack, clones descriptors on spawn, tracks dynamic mappings, and reclaims them during teardown on exit or signal. Supplies process IDs and system telemetry. |
 | [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for entropy, AegisFS file operations, system telemetry, and foreground and background ELF execution. |
 | [`user/hello.rs`](user/hello.rs) | Freestanding `EL0` userspace demo program linked at `0x0040_0000` exercising `SYS_WRITE`, `SYS_SLEEP_MS`, `SYS_SCHED_YIELD`, and `SYS_EXIT`. |
-| [`user/sh.rs`](user/sh.rs) | Interactive `EL0` shell linked as `sh.elf`. Forwards arguments to ELF commands, connects pipeline stages through inherited descriptors, redirects I/O, and provides `kill`, `ls`, and other built-ins. |
+| [`user/sh.rs`](user/sh.rs) | Interactive `EL0` shell linked as `sh.elf`. Forwards arguments to ELF commands, connects pipeline stages through inherited descriptors, redirects I/O, and provides built-ins including `pid`, `kill`, and `ls`. |
 | [`user/wc.rs`](user/wc.rs) | Freestanding `wc.elf` filter that prints newline, whitespace-delimited word, and byte counts for standard input. |
 | [`user/echo.rs`](user/echo.rs) | Freestanding `echo.elf` utility that writes its arguments separated by spaces and ends with a newline. |
 | [`user/cat.rs`](user/cat.rs) | Freestanding `cat.elf` utility that streams its file arguments or standard input to standard output. |
 | [`user/ls.rs`](user/ls.rs) | Freestanding `ls.elf` utility that prints AegisFS filenames and byte sizes using `SYS_READDIR`. |
+| [`user/free.rs`](user/free.rs) | Freestanding `free.elf` utility that prints total, used, and free PMM frames and KiB, online CPUs, and uptime in milliseconds using `SYS_SYSINFO`. |
+| [`user/memtest.rs`](user/memtest.rs) | Freestanding `memtest.elf` utility that checks invalid mapping arguments, writes and verifies three mapped pages, unmaps them individually, and leaves a two-page mapping for process teardown. |
 | [`linker.ld`](linker.ld) | Links the kernel at `0xFFFF_FF80_4008_0000`, derives physical load addresses and a physical boot entry at `0x4008_0000`, and reserves space for the boot stack and 16 MiB heap. |
 
 ## QEMU `virt` Memory Map
@@ -58,6 +61,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | `0x0040_0000..0x007F_DFFF` | Per-process `EL0` ELF64 virtual address space (3-level 4 KiB `L3` pages, `W^X`, non-global 16-bit ASID). |
 | `0x007F_E000..0x007F_EFFF` | Unmapped 4 KiB `EL0` stack guard page. |
 | `0x007F_F000..0x007F_FFFF` | Per-process 4 KiB `EL0` user stack (`UserRw`, `UXN=1, PXN=1`, stack top `0x0080_0000`). |
+| `0x0100_0000..0x1000_0000` (exclusive upper bound) | Per-process dynamic `EL0` mappings, with up to 64 mapped 4 KiB pages per process. |
 
 `TTBR1_EL1` provides EL1 access to the following physical regions through their higher-half aliases.
 
@@ -96,8 +100,14 @@ At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `
 | `209` | `SYS_GETRANDOM` | `x0=buf_ptr`, `x1=len` | Writes up to 256 bytes of VirtIO-RNG entropy to the validated buffer. Returns the count or negative errno, including `-19` (`ENODEV`) when the device is unavailable. |
 | `210` | `SYS_KILL` | `x0=pid`, `x1=sig` | Signals an active EL0 process with SIGINT (`2`) or SIGKILL (`9`). Returns `0` on success or `-3` (`ESRCH`) for an inactive PID. The waiter receives `-128 - sig` after teardown. |
 | `211` | `SYS_READDIR` | `x0=index`, `x1=name_ptr`, `x2=name_cap`, `x3=size_out_ptr` | Writes the zero-based active entry's name bytes and its size as a `usize`. Returns the name length, `0` at the end, or negative errno such as `-34` (`ERANGE`) for insufficient name capacity. |
+| `212` | `SYS_MMAP` | `x0=addr_hint`, `x1=len`, `x2=prot` | Maps zeroed pages in `0x0100_0000..0x1000_0000`. A zero hint lets the kernel select the address. A nonzero hint must be page-aligned and within the range. Returns the mapped address or negative errno. |
+| `213` | `SYS_MUNMAP` | `x0=addr`, `x1=len` | Unmaps a fully mapped range starting at a page-aligned address. Releases backing frames and any empty page tables. Returns `0` or negative errno. |
+| `214` | `SYS_GETPID` | — | Returns the calling process ID or negative errno. |
+| `215` | `SYS_SYSINFO` | `x0=info_ptr` | Writes a 40-byte C-layout `SysInfo` containing five `u64` fields in order `uptime_ms`, `total_frames`, `free_frames`, `used_frames`, and `online_cpus`. Returns `0` or negative errno. |
 
 Open access modes are `O_RDONLY = 0`, `O_WRONLY = 1`, and `O_RDWR = 2`. Combine an access mode with `O_CREAT = 0x40` to create a missing file, `O_TRUNC = 0x200` to truncate a file opened for writing, or `O_APPEND = 0x400` to write at the current end of file. Successful file reads and writes advance the descriptor offset. Access violations return `-9` (`EBADF`).
+
+Both memory syscalls require a nonzero length and round it up to a 4 KiB page boundary. The `SYS_MMAP` protection mask uses `PROT_READ = 1`, `PROT_WRITE = 2`, and `PROT_EXEC = 4`. Process teardown automatically releases any remaining dynamic mappings.
 
 ## Prerequisites & Quickstart
 
@@ -109,7 +119,7 @@ brew install qemu
 cargo run
 ```
 
-`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, and `ls.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, and VirtIO-RNG. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
+`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, and `memtest.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, and VirtIO-RNG. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
 
 Build an optimized image with `cargo build --release`. The ELF binary is written to `target/aarch64-unknown-none/release/aegis`.
 
@@ -123,7 +133,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M \
   -kernel target/aarch64-unknown-none/release/aegis
 ```
 
-The QEMU regression suite builds both profiles and checks v0.9.0 version output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, and entropy. It also exercises argv forwarding, standalone utilities, directory enumeration, pipelines, redirection, invalid-PID handling, foreground Ctrl-C, and zero used PMM frames before halt.
+The QEMU regression suite builds both profiles and checks v0.10.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, and entropy. It also exercises argv forwarding, standalone utilities, directory enumeration, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. It runs `pid`, `free.elf`, and `memtest.elf` from `sh>` and checks that `meminfo` reports zero used PMM frames after the shell exits and before halt.
 
 ```sh
 ./scripts/test-qemu.sh
@@ -151,6 +161,9 @@ The QEMU regression suite builds both profiles and checks v0.9.0 version output,
 | `rm <file>` | Removes an AegisFS file. Also available at `sh>`. |
 | `exec <file> [&]` | Loads and runs an `EL0` ELF64 binary from AegisFS. Append `&` to spawn in the background and return immediately with its PID. |
 | `exec sh.elf` | Opens the interactive `EL0` shell at `sh>`. |
+| `pid` | Prints `[sh] pid=<pid>` from `sh>`. |
+| `free.elf` | Prints physical memory usage, online CPU count, and uptime from `sh>`. |
+| `memtest.elf` | Verifies dynamic mapping and unmapping from `sh>`. Prints `[memtest] ok` on success. |
 | `kill <pid> [sig]` | Signals an active EL0 process from `sh>`. The default signal is `9` (SIGKILL). Use `2` for SIGINT. |
 | `exec-stress [N]` | Spawns `N` (default `4`, clamped to `1..=8`) concurrent `hello.elf` `EL0` processes across all 4 SMP cores, awaits all via `wait_pid`, and reports completion counts. |
 | `trace <on\|off>` | Enables or disables timer and scheduler logging. Run `trace` to show the current settings. |
