@@ -23,6 +23,10 @@ const SYS_DUP2: u64 = 208;
 const SYS_GETRANDOM: u64 = 209;
 const SYS_KILL: u64 = 210;
 const SYS_READDIR: u64 = 211;
+const SYS_MMAP: u64 = 212;
+const SYS_MUNMAP: u64 = 213;
+const SYS_GETPID: u64 = 214;
+const SYS_SYSINFO: u64 = 215;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -299,6 +303,22 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
         SYS_WAITPID => crate::user::sys_waitpid(x0),
         SYS_KILL => crate::user::sys_kill(x0, x1),
         SYS_READDIR => readdir_to_user(x0, x1, x2, x3),
+        SYS_MMAP => match u32::try_from(x2) {
+            Ok(prot) => crate::user::sys_mmap(x0, x1, prot),
+            Err(_) => EINVAL,
+        },
+        SYS_MUNMAP => crate::user::sys_munmap(x0, x1),
+        SYS_GETPID => crate::user::sys_getpid(),
+        SYS_SYSINFO => {
+            if !user_ptr_writable(x0, size_of::<crate::user::SysInfo>()) {
+                return EFAULT;
+            }
+            let mut info = crate::user::SysInfo::default();
+            let result = crate::user::sys_sysinfo(&mut info);
+            // SAFETY: The calling process owns the validated writable destination for the call.
+            unsafe { (x0 as *mut crate::user::SysInfo).write_unaligned(info) };
+            result
+        }
         SYS_UPTIME_MS => crate::timer::uptime_ms() as i64,
         SYS_EXIT => crate::user::exit_to_el1(x0 as i32),
         SYS_SCHED_YIELD => {
