@@ -24,6 +24,11 @@ const NG: u64 = 1 << 11; // non-global, ASID-tagged TLB entry
 pub const PXN: u64 = 1 << 53;
 pub const UXN: u64 = 1 << 54;
 
+pub const PROT_NONE: u32 = 0;
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const PROT_EXEC: u32 = 4;
+
 const MAIR_VALUE: u64 = 0x00FF; // Attr0=0xFF (Normal WB-RWA), Attr1=0x00 (Device-nGnRnE)
 
 const TCR_T0SZ: u64 = 25;
@@ -81,15 +86,11 @@ pub enum PageFlags {
 }
 
 impl PageFlags {
-    const fn bits(self) -> u64 {
+    const fn protection(self) -> u32 {
         match self {
-            Self::UserRo => {
-                DESC_PAGE | ATTR_INDX_NORMAL | AP_EL0_RO | SH_INNER | AF | NG | PXN | UXN
-            }
-            Self::UserRw => {
-                DESC_PAGE | ATTR_INDX_NORMAL | AP_EL0_RW | SH_INNER | AF | NG | PXN | UXN
-            }
-            Self::UserRx => DESC_PAGE | ATTR_INDX_NORMAL | AP_EL0_RO | SH_INNER | AF | NG | PXN,
+            Self::UserRo => PROT_READ,
+            Self::UserRw => PROT_READ | PROT_WRITE,
+            Self::UserRx => PROT_READ | PROT_EXEC,
         }
     }
 }
@@ -133,20 +134,15 @@ impl PageTable {
     }
 
     // SAFETY: `table_phys` must be an owned 4 KiB-aligned L1 or L2 table frame in direct-mapped RAM.
-    unsafe fn ensure_next_table(table_phys: usize, index: usize) -> Result<usize, &'static str> {
+    unsafe fn next_table(table_phys: usize, index: usize) -> Result<(usize, bool), &'static str> {
         // SAFETY: Caller owns `table_phys` exclusively and `index < ENTRIES_PER_TABLE`.
         let entry = unsafe { read_entry(table_phys, index) };
         match entry & DESC_TYPE_MASK {
             0 => {
-                let next_phys =
-                    crate::pmm::alloc_frame().ok_or("mmu: out of physical memory")?;
-                // SAFETY: `next_phys` is a freshly zeroed 4 KiB table frame and `table_phys` is owned exclusively.
-                unsafe {
-                    write_entry(table_phys, index, (next_phys as u64) | DESC_TABLE);
-                }
-                Ok(next_phys)
+                let next_phys = crate::pmm::alloc_frame().ok_or("mmu: out of physical memory")?;
+                Ok((next_phys, true))
             }
-            DESC_TABLE => Ok((entry & ADDR_MASK) as usize),
+            DESC_TABLE => Ok(((entry & ADDR_MASK) as usize, false)),
             _ => Err("mmu: conflicting block descriptor"),
         }
     }
@@ -157,6 +153,10 @@ impl PageTable {
         phys: usize,
         flags: PageFlags,
     ) -> Result<(), &'static str> {
+        self.map_user_4k(virt, phys, flags.protection())
+    }
+
+    pub fn map_user_4k(&mut self, virt: usize, phys: usize, prot: u32) -> Result<(), &'static str> {
         if (virt & (crate::platform::PAGE_SIZE - 1)) != 0
             || (phys & (crate::platform::PAGE_SIZE - 1)) != 0
         {
@@ -171,24 +171,51 @@ impl PageTable {
 
         let (l1_idx, l2_idx, l3_idx) = table_indices(virt);
         // SAFETY: `&mut self` grants exclusive access to the page table hierarchy rooted at `root_phys`.
-        let l2_phys = unsafe { Self::ensure_next_table(self.root_phys, l1_idx)? };
+        let (l2_phys, new_l2) = unsafe { Self::next_table(self.root_phys, l1_idx)? };
         // SAFETY: `l2_phys` is an owned L2 table frame belonging to this `PageTable`.
-        let l3_phys = unsafe { Self::ensure_next_table(l2_phys, l2_idx)? };
+        let (l3_phys, new_l3) = match unsafe { Self::next_table(l2_phys, l2_idx) } {
+            Ok(next) => next,
+            Err(err) => {
+                if new_l2 {
+                    crate::pmm::free_frame(l2_phys);
+                }
+                return Err(err);
+            }
+        };
 
         // SAFETY: `l3_phys` is an owned L3 table frame and `l3_idx < ENTRIES_PER_TABLE`.
         let existing = unsafe { read_entry(l3_phys, l3_idx) };
-        if (existing & DESC_TYPE_MASK) != 0 {
+        if (existing & 1) != 0 {
             return Err("mmu: page already mapped");
         }
 
-        // SAFETY: `l3_phys` is owned exclusively by `&mut self` and `l3_idx < ENTRIES_PER_TABLE`.
+        let access = if prot & PROT_WRITE != 0 {
+            AP_EL0_RW
+        } else {
+            AP_EL0_RO
+        };
+        let execute = if prot & PROT_EXEC != 0 { 0 } else { UXN };
+        let accessed = if prot == PROT_NONE { 0 } else { AF }; // TCR_EL1.HA is clear.
+        let flags =
+            DESC_PAGE | ATTR_INDX_NORMAL | SH_INNER | NG | PXN | access | execute | accessed;
+        // SAFETY: All table frames are owned by `self` and indices are in bounds.
         unsafe {
-            write_entry(l3_phys, l3_idx, (phys as u64) | flags.bits());
+            write_entry(l3_phys, l3_idx, (phys as u64) | flags);
+            if new_l3 {
+                write_entry(l2_phys, l2_idx, (l3_phys as u64) | DESC_TABLE);
+            }
+            if new_l2 {
+                write_entry(self.root_phys, l1_idx, (l2_phys as u64) | DESC_TABLE);
+            }
         }
         Ok(())
     }
 
     pub fn unmap_4k(&mut self, virt: usize) -> Option<usize> {
+        self.unmap_4k_asid(virt, 0)
+    }
+
+    pub fn unmap_4k_asid(&mut self, virt: usize, asid: u16) -> Option<usize> {
         if (virt & (crate::platform::PAGE_SIZE - 1)) != 0 || virt >= VA_SPACE_SIZE {
             return None;
         }
@@ -214,6 +241,33 @@ impl PageTable {
             }
 
             write_entry(l3_phys, l3_idx, 0);
+            let empty_l3 = (0..ENTRIES_PER_TABLE).all(|idx| read_entry(l3_phys, idx) & 1 == 0);
+            let empty_l2 = if empty_l3 {
+                write_entry(l2_phys, l2_idx, 0);
+                (0..ENTRIES_PER_TABLE).all(|idx| read_entry(l2_phys, idx) & 1 == 0)
+            } else {
+                false
+            };
+            if empty_l2 {
+                write_entry(self.root_phys, l1_idx, 0);
+            }
+
+            let operand = (u64::from(asid) << 48) | ((virt as u64 >> 12) & 0x0FFF_FFFF_FFFF);
+            asm!(
+                "dsb ishst",
+                "tlbi vae1is, {operand}",
+                "dsb ish",
+                "isb",
+                operand = in(reg) operand,
+                options(nostack, preserves_flags),
+            );
+            if empty_l3 {
+                flush_asid(asid);
+                crate::pmm::free_frame(l3_phys);
+            }
+            if empty_l2 {
+                crate::pmm::free_frame(l2_phys);
+            }
             Some((l3_entry & ADDR_MASK) as usize)
         }
     }
