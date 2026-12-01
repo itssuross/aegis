@@ -1,8 +1,10 @@
 use core::arch::asm;
+use core::net::Ipv4Addr;
 use core::sync::atomic::Ordering;
 
 use crate::fs;
 use crate::{kprint, kprintln};
+use crate::{net, net_dev};
 
 const LINE_BUF_LEN: usize = 128;
 
@@ -76,6 +78,8 @@ fn execute(line: &str) {
             kprintln!("  meminfo         Show 4 KiB physical frame and kernel heap stats");
             kprintln!("  ps              List active kernel threads");
             kprintln!("  blkinfo         Show virtio-blk device slot, MMIO base, and capacity");
+            kprintln!("  netinfo         Show VirtIO-Net status, MAC, IPv4, and gateway");
+            kprintln!("  ping [ip] [N]   Send N ICMP echo requests (1..=8, default 3)");
             kprintln!("  rand [N]        Print N random 64-bit words (1..=16, default 4)");
             kprintln!("  fsinfo          Show AegisFS sector and file counts");
             kprintln!("  ls              List files");
@@ -201,6 +205,64 @@ fn execute(line: &str) {
                 kprintln!("blkinfo: no virtio-blk device attached");
             }
         },
+        "netinfo" => {
+            if arg.is_some() {
+                kprintln!("usage: netinfo");
+                return;
+            }
+            if !net_dev::is_available() {
+                kprintln!("virtio-net: unavailable");
+                return;
+            }
+            let [a, b, c, d, e, f] = net_dev::mac_addr();
+            kprintln!("virtio-net: up");
+            kprintln!(
+                "  MAC     : {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                a,
+                b,
+                c,
+                d,
+                e,
+                f
+            );
+            kprintln!(
+                "  IPv4    : {}/{}",
+                Ipv4Addr::from(net::GUEST_IP),
+                u32::from_be_bytes(net::NETMASK).count_ones()
+            );
+            kprintln!("  gateway : {}", Ipv4Addr::from(net::GATEWAY_IP));
+        }
+        "ping" => {
+            let dst = arg.map_or(Some(net::GATEWAY_IP), net::parse_ipv4);
+            let count = extra.map_or(Some(3), |raw| raw.parse::<usize>().ok());
+            let (Some(dst), Some(count), None) = (dst, count, parts.next()) else {
+                kprintln!("usage: ping [ip] [count]");
+                return;
+            };
+            if !net_dev::is_available() {
+                kprintln!("ping: no virtio-net device attached");
+                return;
+            }
+            let count = count.clamp(1, 8);
+            let ip = Ipv4Addr::from(dst);
+            let mut received = 0;
+            for seq in 1..=count {
+                match net::ping(dst, seq as u16, 1000) {
+                    Ok(ms) => {
+                        received += 1;
+                        kprintln!("64 bytes from {}: icmp_seq={} time={} ms", ip, seq, ms);
+                    }
+                    Err(error) => kprintln!("ping: icmp_seq={} {}", seq, error),
+                }
+            }
+            let loss = (count - received) * 100 / count;
+            kprintln!(
+                "{} packets transmitted, {} received, {}% packet loss",
+                count,
+                received,
+                loss
+            );
+        }
         "rand" => {
             let count = match (arg, extra) {
                 (None, None) => Some(4),
