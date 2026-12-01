@@ -13,6 +13,8 @@ pub mod fd;
 pub mod fs;
 mod gic;
 mod mmu;
+pub mod net;
+pub mod net_dev;
 pub mod pipe;
 pub mod platform;
 pub mod pmm;
@@ -243,6 +245,18 @@ pub extern "C" fn kmain() -> ! {
         Err(error) => kprintln!("[rng] initialization failed: {}", error),
     }
 
+    match net_dev::init() {
+        Ok(()) => {
+            let [a, b, c, d, e, f] = net_dev::mac_addr();
+            kprintln!(
+                "[net] virtio-net initialized mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                a, b, c, d, e, f
+            );
+        }
+        Err("net: device unavailable") => kprintln!("[net] no virtio-net device"),
+        Err(error) => kprintln!("[net] initialization failed: {}", error),
+    }
+
     scheduler::spawn("worker-alpha", worker_alpha);
     scheduler::spawn("worker-beta", worker_beta);
     scheduler::spawn("shell", shell::shell_main);
@@ -304,7 +318,11 @@ extern "C" fn worker_beta() -> ! {
 }
 
 fn idle() -> ! {
+    let network_up = net_dev::is_available();
     loop {
+        if network_up {
+            net::poll();
+        }
         // SAFETY: IRQs are enabled and can wake the idle core from WFI.
         unsafe {
             asm!("wfi", options(nomem, nostack, preserves_flags));
