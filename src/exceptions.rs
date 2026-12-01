@@ -1,4 +1,4 @@
-use core::arch::{asm, naked_asm};
+use core::arch::asm;
 
 use crate::user::{E2BIG, MAX_ARG_PAYLOAD, MAX_ARGS};
 
@@ -37,27 +37,47 @@ const EINVAL: i64 = -22;
 const ENAMETOOLONG: i64 = -36;
 const ENOSYS: i64 = -38;
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[allow(dead_code)]
 pub struct TrapFrame {
     pub regs: [u64; 31],
     pub sp_el0: u64,
     pub elr_el1: u64,
     pub spsr_el1: u64,
+    pub q: [u128; 32],
+    pub fpsr: u64,
+    pub fpcr: u64,
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[allow(dead_code)]
 pub struct El0TrapFrame {
     pub regs: [u64; 31],
     pub elr_el1: u64,
     pub spsr_el1: u64,
     pub sp_el0: u64,
+    pub q: [u128; 32],
+    pub fpsr: u64,
+    pub fpcr: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<El0TrapFrame>() == 272);
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 800);
+const _: () = assert!(core::mem::align_of::<TrapFrame>() == 16);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, sp_el0) == 248);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, elr_el1) == 256);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, spsr_el1) == 264);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, q) == 272);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, fpsr) == 784);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, fpcr) == 792);
+
+const _: () = assert!(core::mem::size_of::<El0TrapFrame>() == 800);
+const _: () = assert!(core::mem::align_of::<El0TrapFrame>() == 16);
 const _: () = assert!(core::mem::offset_of!(El0TrapFrame, elr_el1) == 248);
 const _: () = assert!(core::mem::offset_of!(El0TrapFrame, spsr_el1) == 256);
+const _: () = assert!(core::mem::offset_of!(El0TrapFrame, sp_el0) == 264);
+const _: () = assert!(core::mem::offset_of!(El0TrapFrame, q) == 272);
+const _: () = assert!(core::mem::offset_of!(El0TrapFrame, fpsr) == 784);
+const _: () = assert!(core::mem::offset_of!(El0TrapFrame, fpcr) == 792);
 
 unsafe extern "C" {
     static exception_vector_table: u8;
@@ -432,7 +452,8 @@ pub extern "C" fn handle_sync_exception(frame: &mut TrapFrame) {
     );
 }
 
-extern "C" fn dispatch_el0_sync(frame: &mut El0TrapFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_el0_sync(frame: &mut El0TrapFrame) {
     crate::user::terminate_if_signaled();
     let esr = read_esr_el1();
     let ec = (esr >> 26) & 0x3F;
@@ -454,73 +475,8 @@ extern "C" fn dispatch_el0_sync(frame: &mut El0TrapFrame) {
     crate::user::exit_to_el1(-1);
 }
 
-macro_rules! call_preserving_fp {
-    ($dispatch:path) => {
-        naked_asm!(
-        "sub sp, sp, #544",
-        "stp q0, q1, [sp, #0]",
-        "stp q2, q3, [sp, #32]",
-        "stp q4, q5, [sp, #64]",
-        "stp q6, q7, [sp, #96]",
-        "stp q8, q9, [sp, #128]",
-        "stp q10, q11, [sp, #160]",
-        "stp q12, q13, [sp, #192]",
-        "stp q14, q15, [sp, #224]",
-        "stp q16, q17, [sp, #256]",
-        "stp q18, q19, [sp, #288]",
-        "stp q20, q21, [sp, #320]",
-        "stp q22, q23, [sp, #352]",
-        "stp q24, q25, [sp, #384]",
-        "stp q26, q27, [sp, #416]",
-        "stp q28, q29, [sp, #448]",
-        "stp q30, q31, [sp, #480]",
-        "mrs x9, fpcr",
-        "mrs x10, fpsr",
-        "str x9, [sp, #512]",
-        "str x10, [sp, #520]",
-        "str x30, [sp, #528]",
-        "bl {dispatch}",
-        "ldr x30, [sp, #528]",
-        "ldr x9, [sp, #512]",
-        "ldr x10, [sp, #520]",
-        "msr fpcr, x9",
-        "msr fpsr, x10",
-        "ldp q30, q31, [sp, #480]",
-        "ldp q28, q29, [sp, #448]",
-        "ldp q26, q27, [sp, #416]",
-        "ldp q24, q25, [sp, #384]",
-        "ldp q22, q23, [sp, #352]",
-        "ldp q20, q21, [sp, #320]",
-        "ldp q18, q19, [sp, #288]",
-        "ldp q16, q17, [sp, #256]",
-        "ldp q14, q15, [sp, #224]",
-        "ldp q12, q13, [sp, #192]",
-        "ldp q10, q11, [sp, #160]",
-        "ldp q8, q9, [sp, #128]",
-        "ldp q6, q7, [sp, #96]",
-        "ldp q4, q5, [sp, #64]",
-        "ldp q2, q3, [sp, #32]",
-        "ldp q0, q1, [sp, #0]",
-        "add sp, sp, #544",
-        "ret",
-            dispatch = sym $dispatch,
-        );
-    };
-}
-
-#[unsafe(export_name = "handle_el0_sync")]
-#[unsafe(naked)]
-pub extern "C" fn el0_sync_entry(_frame: &mut El0TrapFrame) {
-    call_preserving_fp!(dispatch_el0_sync);
-}
-
-#[unsafe(export_name = "handle_irq_exception")]
-#[unsafe(naked)]
-pub extern "C" fn irq_entry(_frame: &mut TrapFrame) {
-    call_preserving_fp!(handle_irq_exception);
-}
-
-extern "C" fn handle_irq_exception(_frame: &mut TrapFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn handle_irq_exception(_frame: *mut u8) {
     let spsr: u64;
     // SAFETY: IRQ entry saved SPSR_EL1 and no context switch has occurred in this handler.
     unsafe {
