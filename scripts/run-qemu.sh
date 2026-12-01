@@ -70,4 +70,4 @@ if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
     cleanup_disk_build
     trap - 0
 fi
-exec qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M -nographic -serial mon:stdio -global virtio-mmio.force-legacy=false -drive file=disk.img,if=none,format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device -kernel "$@"
+exec qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M -nographic -serial mon:stdio -global virtio-mmio.force-legacy=false -drive file=disk.img,if=none,format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device -netdev user,id=net0 -device virtio-net-device,netdev=net0 -kernel "$@"
