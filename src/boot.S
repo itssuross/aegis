@@ -23,7 +23,8 @@ _start:
     eret
 
 el1_entry:
-    mov x0, #(3 << 20) // CPACR_EL1.FPEN
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20) // CPACR_EL1.FPEN
     msr cpacr_el1, x0
     isb
 
@@ -53,11 +54,12 @@ secondary_entry:
     msr daifset, #0xf // mask D, A, I, F
     mov x19, x0
 
-    mov x1, #(3 << 20) // CPACR_EL1.FPEN
-    msr cpacr_el1, x1
+    mrs x0, cpacr_el1
+    orr x0, x0, #(3 << 20) // CPACR_EL1.FPEN
+    msr cpacr_el1, x0
     isb
 
-    sub x1, x0, #1
+    sub x1, x19, #1
     lsl x1, x1, #14 // 16384 bytes per core
     adrp x2, secondary_stacks
     add x2, x2, :lo12:secondary_stacks
