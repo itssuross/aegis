@@ -52,6 +52,7 @@ const ENFILE: i64 = -23;
 const EMFILE: i64 = -24;
 const ENOSPC: i64 = -28;
 const ERANGE: i64 = -34;
+const ETIMEDOUT: i64 = -110;
 
 const _: () = assert!(USER_STACK_GUARD + PAGE_SIZE == USER_STACK_BASE);
 const _: () = assert!(USER_STACK_BASE + PAGE_SIZE == USER_STACK_TOP);
@@ -1122,6 +1123,61 @@ pub fn sys_sysinfo(out: &mut SysInfo) -> i64 {
         online_cpus: crate::smp::online_cpus() as u64,
     };
     0
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct NetInfo {
+    pub available: u8,
+    pub mac: [u8; 6],
+    pub _pad: u8,
+    pub ip: [u8; 4],
+    pub netmask: [u8; 4],
+    pub gateway: [u8; 4],
+}
+
+const _: () = assert!(size_of::<NetInfo>() == 20);
+
+pub fn sys_netinfo(out: &mut NetInfo) -> i64 {
+    *out = NetInfo {
+        available: u8::from(crate::net_dev::is_available()),
+        mac: crate::net_dev::mac_addr(),
+        _pad: 0,
+        ip: crate::net::GUEST_IP,
+        netmask: crate::net::NETMASK,
+        gateway: crate::net::GATEWAY_IP,
+    };
+    0
+}
+
+pub fn sys_ping(dst_ip_be: u32, seq: u16, timeout_ms: u64) -> i64 {
+    if !crate::net_dev::is_available() {
+        return ENODEV;
+    }
+    let ip = dst_ip_be.to_be_bytes();
+    crate::net::ping(ip, seq, timeout_ms.clamp(1, 5000)).map_or(ETIMEDOUT, |ms| ms as i64)
+}
+
+pub fn sys_udp_sendto(dst_ip_be: u32, src_port: u16, dst_port: u16, payload: &[u8]) -> i64 {
+    if !crate::net_dev::is_available() {
+        return ENODEV;
+    }
+    crate::net::udp_send(dst_ip_be.to_be_bytes(), src_port, dst_port, payload)
+        .map_or(EINVAL, |()| payload.len() as i64)
+}
+
+pub fn sys_udp_recvfrom(local_port: u16, dst: &mut [u8], meta_out: Option<&mut [u32; 2]>) -> i64 {
+    if !crate::net_dev::is_available() {
+        return ENODEV;
+    }
+    crate::net::poll();
+    let Some((src_ip, src_port, n)) = crate::net::udp_recv(local_port, dst) else {
+        return 0;
+    };
+    if let Some(meta) = meta_out {
+        *meta = [u32::from_be_bytes(src_ip), u32::from(src_port)];
+    }
+    n as i64
 }
 
 pub fn sys_read(fd: usize, buf: &mut [u8]) -> i64 {
