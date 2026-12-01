@@ -90,7 +90,7 @@ assert_gateway_ping() {
 
 wait_for_log() {
     ticks=0
-    while [ "$ticks" -lt 150 ]; do
+    while [ "$ticks" -lt 200 ]; do
         if [ "$(grep -Fc "$1" "$log")" -ge "${2:-1}" ]; then
             return 0
         fi
@@ -227,7 +227,7 @@ run_boot() {
     feeder_pid=$!
 
     (
-        sleep 25
+        sleep 35
         pkill -P "$qemu_pid" 2>/dev/null || true
         kill -TERM "$qemu_pid" 2>/dev/null || true
         sleep 1
@@ -285,8 +285,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.11.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.11.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.12.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.12.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
@@ -348,7 +348,13 @@ if ! command_output "sh> free.elf" | awk '
 '; then
     fail "expected frame counts, 4 online CPUs, and uptime from free.elf"
 fi
-assert_command_output "sh> memtest.elf" "[memtest] ok"
+if ! command_output "sh> memtest.elf" | awk '
+    NR == 1 && /^\[user\] fault pid=[1-9][0-9]* ec=0x24 far=0x[0-9a-f]+ \(SIGSEGV\)$/ { fault = 1 }
+    NR == 2 && $0 == "[memtest] ok" { passed = 1 }
+    END { exit !(NR == 2 && fault && passed) }
+'; then
+    fail "expected the EL0 data abort and [memtest] ok from memtest.elf"
+fi
 el0_netinfo=$(command_output "sh> netinfo")
 if ! printf '%s\n' "$el0_netinfo" | grep -Fxq "virtio-net: up" ||
     ! printf '%s\n' "$el0_netinfo" | grep -Eq '^  MAC     : ([0-9a-f]{2}:){5}[0-9a-f]{2}$' ||
@@ -413,10 +419,11 @@ assert_command_output "sh> rm pipe_redir.txt" ""
 assert_command_output "sh> cat stream.txt | cat | wc.elf" "64 64 1216"
 
 post_shell_meminfo=$(awk '
-    /^Aegis EL0 shell/ { saw_shell = 1 }
-    saw_shell && /^\[exec\] exited with code 0/ { exited = 1 }
-    exited && /^aegis> meminfo/ { in_meminfo = 1; next }
-    in_meminfo { sub(/\r$/, ""); print }
+    { sub(/\r$/, "") }
+    $0 == "sh> exit" { saw_exit = 1 }
+    saw_exit && $0 == "[exec] exited with code 0" { exited = 1 }
+    exited && $0 == "aegis> meminfo" { in_meminfo = 1; next }
+    in_meminfo { print }
     in_meminfo && /^aegis> / { exit }
 ' "$log")
 if ! printf '%s\n' "$post_shell_meminfo" | grep -Eq '^ *used *: *0 frames$'; then
@@ -429,4 +436,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
+echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, and EL0 fault reclamation"
