@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use core::fmt::{self, Write};
+use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
 
 const SYS_CLOSE: u64 = 57;
@@ -21,6 +22,7 @@ const SYS_GETRANDOM: u64 = 209;
 const SYS_KILL: u64 = 210;
 const SYS_READDIR: u64 = 211;
 const SYS_GETPID: u64 = 214;
+const SYS_NETINFO: u64 = 216;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -39,6 +41,19 @@ const MAX_PIPELINE_STAGES: usize = 15;
 const LINE_BUF_LEN: usize = 128;
 const MAX_ARGS: usize = 16;
 const NAME_CAPACITY: usize = 48;
+
+#[repr(C)]
+#[derive(Default)]
+struct NetInfo {
+    available: u8,
+    mac: [u8; 6],
+    _pad: u8,
+    ip: [u8; 4],
+    netmask: [u8; 4],
+    gateway: [u8; 4],
+}
+
+const _: () = assert!(size_of::<NetInfo>() == 20);
 
 // SAFETY: Callers must supply arguments and valid buffers for the selected syscall.
 unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize, arg3: usize) -> i64 {
@@ -149,6 +164,11 @@ fn sys_getpid() -> i64 {
     unsafe { syscall(SYS_GETPID, 0, 0, 0, 0) }
 }
 
+fn sys_netinfo(info: &mut NetInfo) -> i64 {
+    // SAFETY: The syscall writes a C-layout NetInfo into this writable buffer.
+    unsafe { syscall(SYS_NETINFO, info as *mut NetInfo as usize, 0, 0, 0) }
+}
+
 fn sys_exit(code: i32) -> ! {
     // SAFETY: SYS_EXIT accepts the exit status in x0 and never returns.
     unsafe {
@@ -257,6 +277,24 @@ fn fsinfo() {
     let _ = writeln!(
         Output(STDOUT),
         "AegisFS: {total} sectors ({used} used, {free} free), {active}/{max} files"
+    );
+}
+
+fn netinfo() {
+    let mut info = NetInfo::default();
+    let result = sys_netinfo(&mut info);
+    if result < 0 {
+        let _ = writeln!(Output(STDOUT), "netinfo: cannot get interface status ({result})");
+        return;
+    }
+    let status = if info.available != 0 { "up" } else { "unavailable" };
+    let [a, b, c, d, e, f] = info.mac;
+    let ip = Ipv4Addr::from(info.ip);
+    let prefix = u32::from_be_bytes(info.netmask).count_ones();
+    let gateway = Ipv4Addr::from(info.gateway);
+    let _ = writeln!(
+        Output(STDOUT),
+        "virtio-net: {status}\n  MAC     : {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}\n  IPv4    : {ip}/{prefix}\n  gateway : {gateway}"
     );
 }
 
@@ -426,7 +464,7 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         "help" => print(concat!(
             "help\necho <text>\nfsinfo\nls\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
-            "uptime\npid\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
+            "uptime\npid\nnetinfo\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
             "<file.elf> [args ...]\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
         )),
         "echo" => {
@@ -435,6 +473,8 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
         }
         "fsinfo" if arg.is_empty() => fsinfo(),
         "fsinfo" => print("usage: fsinfo\n"),
+        "netinfo" if arg.is_empty() => netinfo(),
+        "netinfo" => print("usage: netinfo\n"),
         "ls" if arg.is_empty() => ls(),
         "ls" => print("usage: ls\n"),
         "cat" => cat(arg.trim_end(), has_input, interactive),
