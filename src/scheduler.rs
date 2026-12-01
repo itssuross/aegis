@@ -7,7 +7,7 @@ use crate::sync::{IrqSpinLock, irq_restore, irq_save_disable};
 
 const MAX_THREADS: usize = MAX_CPUS + 12;
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Default, Clone, Copy)]
 pub struct CpuContext {
     x19: u64,
@@ -23,14 +23,20 @@ pub struct CpuContext {
     x29: u64,
     x30: u64,
     sp: u64,
+    q: [u128; 32],
+    fpsr: u64,
+    fpcr: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<CpuContext>() == 104);
+const _: () = assert!(core::mem::align_of::<CpuContext>() == 16);
+const _: () = assert!(core::mem::size_of::<CpuContext>() == 640);
 const _: () = assert!(core::mem::offset_of!(CpuContext, sp) == 96);
+const _: () = assert!(core::mem::offset_of!(CpuContext, q) == 112);
+const _: () = assert!(core::mem::offset_of!(CpuContext, fpsr) == 624);
+const _: () = assert!(core::mem::offset_of!(CpuContext, fpcr) == 632);
 const _: () = assert!(core::mem::align_of::<[u128; 1024]>() == 16);
 
 unsafe extern "C" {
-    #[link_name = "switch_context_with_fp"]
     fn switch_context(prev: *mut CpuContext, next: *const CpuContext);
     fn thread_entry_trampoline();
 }
