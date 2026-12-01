@@ -36,6 +36,7 @@ pub(crate) const MAX_ARGS: usize = 16;
 pub(crate) const MAX_ARG_PAYLOAD: usize = 1024;
 const SIGINT: usize = 2;
 const SIGKILL: usize = 9;
+const SIGSEGV: usize = 11;
 
 const ENOENT: i64 = -2;
 const ESRCH: i64 = -3;
@@ -71,11 +72,17 @@ unsafe extern "C" {
     fn enter_el0(entry: usize, user_sp: usize, argc: usize, argv: usize) -> !;
 }
 
+#[derive(Clone, Copy, Default)]
+struct MmapPage {
+    number: u16,
+    prot: u32,
+}
+
 struct UserAddressSpace {
     asid: u16,
     pt: Option<PageTable>,
     frames: Vec<usize>,
-    mmap_pages: [u16; MAX_MMAP_PAGES_PER_PROC],
+    mmap_pages: Box<[MmapPage; MAX_MMAP_PAGES_PER_PROC]>,
     mmap_page_count: usize,
 }
 
@@ -88,22 +95,22 @@ impl UserAddressSpace {
     fn mmap_range(&self, hint: usize, count: usize) -> Option<(usize, usize)> {
         let pages = &self.mmap_pages[..self.mmap_page_count];
         if hint != 0 && hint + count <= USER_MMAP_LIMIT / PAGE_SIZE {
-            let index = pages.partition_point(|&page| usize::from(page) < hint);
+            let index = pages.partition_point(|page| usize::from(page.number) < hint);
             if pages
                 .get(index)
-                .is_none_or(|&page| usize::from(page) >= hint + count)
+                .is_none_or(|page| usize::from(page.number) >= hint + count)
             {
                 return Some((hint, index));
             }
         }
 
         let mut start = USER_MMAP_BASE / PAGE_SIZE;
-        for (index, &page) in pages.iter().enumerate() {
-            let page = usize::from(page);
-            if start + count <= page {
+        for (index, page) in pages.iter().enumerate() {
+            let number = usize::from(page.number);
+            if start + count <= number {
                 return Some((start, index));
             }
-            start = page + 1;
+            start = number + 1;
         }
         (start + count <= USER_MMAP_LIMIT / PAGE_SIZE).then_some((start, pages.len()))
     }
@@ -132,7 +139,10 @@ impl UserAddressSpace {
             .iter_mut()
             .zip(start..end)
         {
-            *slot = page as u16;
+            *slot = MmapPage {
+                number: page as u16,
+                prot,
+            };
         }
         self.mmap_page_count += count;
         crate::mmu::flush_asid(self.asid);
@@ -142,22 +152,52 @@ impl UserAddressSpace {
         (start * PAGE_SIZE) as i64
     }
 
-    fn munmap(&mut self, start: usize, count: usize) -> i64 {
+    fn mapped_range(&self, start: usize, count: usize) -> Option<core::ops::Range<usize>> {
         let pages = &self.mmap_pages[..self.mmap_page_count];
-        let Ok(index) = pages.binary_search(&(start as u16)) else {
+        let index = pages
+            .binary_search_by_key(&(start as u16), |page| page.number)
+            .ok()?;
+        let end = index + count;
+        (usize::from(pages.get(end - 1)?.number) == start + count - 1).then_some(index..end)
+    }
+
+    fn mprotect(&mut self, start: usize, count: usize, prot: u32) -> i64 {
+        let Some(range) = self.mapped_range(start, count) else {
             return EINVAL;
         };
-        let end_index = index + count;
-        if pages.get(end_index - 1).map(|&page| usize::from(page)) != Some(start + count - 1) {
-            return EINVAL;
+        let pt = self.pt.as_mut().expect("page table missing");
+        for page in start..start + count {
+            let Some((phys, _)) = pt.translate(page * PAGE_SIZE) else {
+                return EINVAL;
+            };
+            if prot & PROT_EXEC != 0 {
+                clean_user_code(phys);
+            }
         }
+        for page in &mut self.mmap_pages[range] {
+            if page.prot != prot {
+                pt.protect_4k_asid(usize::from(page.number) * PAGE_SIZE, prot, self.asid)
+                    .expect("validated mmap page missing");
+                page.prot = prot;
+            }
+        }
+        if prot & PROT_EXEC != 0 {
+            sync_user_code();
+        }
+        0
+    }
+
+    fn munmap(&mut self, start: usize, count: usize) -> i64 {
+        let Some(range) = self.mapped_range(start, count) else {
+            return EINVAL;
+        };
 
         let pt = self.pt.as_mut().expect("page table missing");
         for page in start..start + count {
             free_mmap_page(pt, self.asid, page);
         }
         self.mmap_pages
-            .copy_within(end_index..self.mmap_page_count, index);
+            .copy_within(range.end..self.mmap_page_count, range.start);
         self.mmap_page_count -= count;
         0
     }
@@ -185,8 +225,8 @@ fn free_mmap_page(pt: &mut PageTable, asid: u16, page: usize) {
 impl Drop for UserAddressSpace {
     fn drop(&mut self) {
         if let Some(pt) = &mut self.pt {
-            for &page in &self.mmap_pages[..self.mmap_page_count] {
-                free_mmap_page(pt, self.asid, usize::from(page));
+            for page in &self.mmap_pages[..self.mmap_page_count] {
+                free_mmap_page(pt, self.asid, usize::from(page.number));
             }
         }
         if self.asid != 0 {
@@ -560,6 +600,27 @@ pub fn sigint_foreground() -> bool {
 }
 
 pub fn exit_to_el1(code: i32) -> ! {
+    exit_process(code, None)
+}
+
+#[allow(dead_code, reason = "EL0 abort handler before exception wiring")]
+pub fn handle_user_fault(ec: u64, _esr: u64, far: u64) -> ! {
+    let tid = crate::scheduler::current_tid();
+    let pid = PROCESSES
+        .lock()
+        .by_tid(tid)
+        .expect("missing faulting process")
+        .pid;
+    crate::kprintln!(
+        "[user] fault pid={} ec={:#x} far={:#x} (SIGSEGV)",
+        pid,
+        ec,
+        far
+    );
+    exit_process(0, Some(SIGSEGV))
+}
+
+fn exit_process(code: i32, signal: Option<usize>) -> ! {
     let tid = crate::scheduler::current_tid();
     // SAFETY: Clearing `SP_EL0` at EL1 before exiting the EL0 thread has no memory side effects.
     unsafe {
@@ -580,7 +641,8 @@ pub fn exit_to_el1(code: i32) -> ! {
         let foreground_root = table.foreground_root();
         let addr_space = table.by_tid(tid).and_then(|proc| {
             proc.exit_code = Some(
-                proc.pending_signal
+                signal
+                    .or(proc.pending_signal)
                     .map_or(i64::from(code), |sig| -128 - sig as i64),
             );
             proc.completed = true;
@@ -691,7 +753,7 @@ fn load_elf_image(image: &[u8]) -> Result<(UserAddressSpace, usize, usize), &'st
         asid: 0,
         pt: Some(pt),
         frames: Vec::new(),
-        mmap_pages: [0; MAX_MMAP_PAGES_PER_PROC],
+        mmap_pages: Box::new([MmapPage::default(); MAX_MMAP_PAGES_PER_PROC]),
         mmap_page_count: 0,
     };
 
@@ -1093,6 +1155,28 @@ pub fn sys_munmap(addr: usize, len: usize) -> i64 {
         return ESRCH;
     };
     space.munmap(addr / PAGE_SIZE, count)
+}
+
+#[allow(dead_code, reason = "mprotect handler before syscall wiring")]
+pub fn sys_mprotect(addr: usize, len: usize, prot: u32) -> i64 {
+    if addr % PAGE_SIZE != 0
+        || !(USER_MMAP_BASE..USER_MMAP_LIMIT).contains(&addr)
+        || len == 0
+        || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+    {
+        return EINVAL;
+    }
+    let count = len.div_ceil(PAGE_SIZE);
+    if count > (USER_MMAP_LIMIT - addr) / PAGE_SIZE {
+        return EINVAL;
+    }
+
+    let tid = crate::scheduler::current_tid();
+    let mut table = PROCESSES.lock();
+    let Some(space) = table.by_tid(tid).and_then(|proc| proc.addr_space.as_mut()) else {
+        return ESRCH;
+    };
+    space.mprotect(addr / PAGE_SIZE, count, prot)
 }
 
 pub fn sys_getpid() -> i64 {
