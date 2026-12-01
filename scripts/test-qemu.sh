@@ -76,6 +76,18 @@ assert_rand_output() {
     fi
 }
 
+assert_gateway_ping() {
+    ping_output=$(command_output "$1")
+    for seq in 1 2; do
+        if ! printf '%s\n' "$ping_output" | grep -Eq "^64 bytes from 10\.0\.2\.2: icmp_seq=$seq time=[0-9]+ ms$"; then
+            fail "expected gateway ping reply for sequence $seq after $1"
+        fi
+    done
+    if ! printf '%s\n' "$ping_output" | grep -Fxq "2 packets transmitted, 2 received, 0% packet loss"; then
+        fail "expected both gateway pings to succeed after $1"
+    fi
+}
+
 wait_for_log() {
     ticks=0
     while [ "$ticks" -lt 150 ]; do
@@ -137,6 +149,8 @@ boot_two() {
         "pid" \
         "free.elf" \
         "memtest.elf" \
+        "netinfo" \
+        "ping.elf 10.0.2.2 2" \
         "echo hello from el0 shell" \
         "cat motd.txt" \
         "ls.elf" \
@@ -252,15 +266,7 @@ run_boot boot1 boot_one
 if ! command_output "aegis> netinfo" | grep -Fq "10.0.2.15/24"; then
     fail "expected guest IPv4 address from netinfo"
 fi
-ping_output=$(command_output "aegis> ping 10.0.2.2 2")
-for seq in 1 2; do
-    if ! printf '%s\n' "$ping_output" | grep -Eq "^64 bytes from 10\.0\.2\.2: icmp_seq=$seq time=[0-9]+ ms$"; then
-        fail "expected gateway ping reply for sequence $seq"
-    fi
-done
-if ! printf '%s\n' "$ping_output" | grep -Fxq "2 packets transmitted, 2 received, 0% packet loss"; then
-    fail "expected both gateway pings to succeed"
-fi
+assert_gateway_ping "aegis> ping 10.0.2.2 2"
 assert_contains "AegisFS: 512 sectors"
 assert_line "hello-aegis-fs-v2"
 
@@ -279,8 +285,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.10.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.10.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.11.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.11.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
@@ -317,7 +323,7 @@ assert_shell_line() {
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
 for command in "help" "echo <text>" "fsinfo" "ls" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
-    "uptime" "pid" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
+    "uptime" "pid" "netinfo" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
     "pipetest" "exit [code]" "cmd1 | cmd2"; do
     assert_shell_line "$command"
 done
@@ -343,9 +349,17 @@ if ! command_output "sh> free.elf" | awk '
     fail "expected frame counts, 4 online CPUs, and uptime from free.elf"
 fi
 assert_command_output "sh> memtest.elf" "[memtest] ok"
+el0_netinfo=$(command_output "sh> netinfo")
+if ! printf '%s\n' "$el0_netinfo" | grep -Fxq "virtio-net: up" ||
+    ! printf '%s\n' "$el0_netinfo" | grep -Eq '^  MAC     : ([0-9a-f]{2}:){5}[0-9a-f]{2}$' ||
+    ! printf '%s\n' "$el0_netinfo" | grep -Fxq "  IPv4    : 10.0.2.15/24" ||
+    ! printf '%s\n' "$el0_netinfo" | grep -Fxq "  gateway : 10.0.2.2"; then
+    fail "expected an active interface, MAC, guest IPv4 address, and gateway from EL0 netinfo"
+fi
+assert_gateway_ping "sh> ping.elf 10.0.2.2 2"
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! printf '%s\n' "$shell_output" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 11/32 files$'; then
+if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 12/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -363,7 +377,7 @@ assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
 listing=$(command_output "sh> ls.elf")
-for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf; do
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf; do
     if ! printf '%s\n' "$listing" | awk -v name="$file" '
         $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
         END { exit !found }
@@ -406,7 +420,7 @@ post_shell_meminfo=$(awk '
     in_meminfo && /^aegis> / { exit }
 ' "$log")
 if ! printf '%s\n' "$post_shell_meminfo" | grep -Eq '^ *used *: *0 frames$'; then
-    echo "FAIL: expected 0 used PMM frames after memtest.elf and sh.elf exited" >&2
+    echo "FAIL: expected 0 used PMM frames after sh.elf and its children exited" >&2
     cat "$log" >&2
     exit 1
 fi
@@ -415,4 +429,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Net ARP and ICMP, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
+echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
