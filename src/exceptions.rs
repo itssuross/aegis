@@ -27,6 +27,10 @@ const SYS_MMAP: u64 = 212;
 const SYS_MUNMAP: u64 = 213;
 const SYS_GETPID: u64 = 214;
 const SYS_SYSINFO: u64 = 215;
+const SYS_NETINFO: u64 = 216;
+const SYS_PING: u64 = 217;
+const SYS_UDP_SENDTO: u64 = 218;
+const SYS_UDP_RECVFROM: u64 = 219;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -221,6 +225,28 @@ fn readdir_to_user(index: usize, name_ptr: usize, name_cap: usize, size_ptr: usi
     len
 }
 
+fn udp_recvfrom_to_user(port: u16, buf_ptr: usize, cap: usize, meta_ptr: usize) -> i64 {
+    if !user_ptr_writable(buf_ptr, cap)
+        || (meta_ptr != 0 && !user_ptr_writable(meta_ptr, size_of::<[u32; 2]>()))
+    {
+        return EFAULT;
+    }
+    let dst = if cap == 0 {
+        &mut []
+    } else {
+        // SAFETY: The calling process owns the validated writable payload buffer.
+        unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, cap) }
+    };
+    const NO_SOURCE_PORT: u32 = u32::MAX;
+    let mut meta = [0, NO_SOURCE_PORT];
+    let result = crate::user::sys_udp_recvfrom(port, dst, (meta_ptr != 0).then_some(&mut meta));
+    if meta[1] != NO_SOURCE_PORT {
+        // SAFETY: The metadata destination is validated and the payload borrow has ended.
+        unsafe { (meta_ptr as *mut [u32; 2]).write_unaligned(meta) };
+    }
+    result
+}
+
 fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
     let x0 = frame.regs[0] as usize;
     let x1 = frame.regs[1] as usize;
@@ -318,6 +344,33 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
             // SAFETY: The calling process owns the validated writable destination for the call.
             unsafe { (x0 as *mut crate::user::SysInfo).write_unaligned(info) };
             result
+        }
+        SYS_NETINFO => {
+            if !user_ptr_writable(x0, size_of::<crate::user::NetInfo>()) {
+                return EFAULT;
+            }
+            let mut info = crate::user::NetInfo::default();
+            let result = crate::user::sys_netinfo(&mut info);
+            // SAFETY: The full NetInfo fits in validated writable user pages.
+            unsafe { (x0 as *mut crate::user::NetInfo).write_unaligned(info) };
+            result
+        }
+        SYS_PING => crate::user::sys_ping(x0 as u32, x1 as u16, x2 as u64),
+        SYS_UDP_SENDTO => {
+            let len = (frame.regs[4] as usize).min(crate::net::MAX_UDP_PAYLOAD);
+            if !user_ptr_readable(x3, len) {
+                return EFAULT;
+            }
+            let payload = if len == 0 {
+                &[]
+            } else {
+                // SAFETY: The process owns the readable mapping and resumes with its TTBR0.
+                unsafe { core::slice::from_raw_parts(x3 as *const u8, len) }
+            };
+            crate::user::sys_udp_sendto(x0 as u32, x1 as u16, x2 as u16, payload)
+        }
+        SYS_UDP_RECVFROM => {
+            udp_recvfrom_to_user(x0 as u16, x1, x2.min(crate::net::MAX_UDP_PAYLOAD), x3)
         }
         SYS_UPTIME_MS => crate::timer::uptime_ms() as i64,
         SYS_EXIT => crate::user::exit_to_el1(x0 as i32),
