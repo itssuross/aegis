@@ -14,6 +14,7 @@ const DESC_PAGE: u64 = 0b11; // L3 4 KiB page descriptor
 const ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000; // OA[47:12]
 const ATTR_INDX_NORMAL: u64 = 0 << 2;
 const ATTR_INDX_DEVICE: u64 = 1 << 2;
+const AP_MASK: u64 = 0b11 << 6;
 const AP_EL1_RW: u64 = 0b00 << 6;
 const AP_EL0_RW: u64 = 0b01 << 6;
 const AP_EL0_RO: u64 = 0b11 << 6;
@@ -103,6 +104,17 @@ const fn table_indices(virt: usize) -> (usize, usize, usize) {
     (l1, l2, l3)
 }
 
+fn user_page_permissions(prot: u32) -> u64 {
+    let access = if prot & PROT_WRITE != 0 {
+        AP_EL0_RW
+    } else {
+        AP_EL0_RO
+    };
+    let execute = if prot & PROT_EXEC != 0 { 0 } else { UXN };
+    let accessed = if prot == PROT_NONE { 0 } else { AF }; // TCR_EL1.HA is clear.
+    PXN | access | execute | accessed
+}
+
 // SAFETY: `table_phys` must be a valid 4 KiB-aligned table frame in direct-mapped RAM
 // and `index < ENTRIES_PER_TABLE`.
 #[inline]
@@ -147,6 +159,21 @@ impl PageTable {
         }
     }
 
+    fn mapped_l3(&self, l1_idx: usize, l2_idx: usize) -> Option<(usize, usize)> {
+        // SAFETY: The root table is live and the indices came from table_indices.
+        let l1_entry = unsafe { read_entry(self.root_phys, l1_idx) };
+        if l1_entry & DESC_TYPE_MASK != DESC_TABLE {
+            return None;
+        }
+        let l2_phys = (l1_entry & ADDR_MASK) as usize;
+        // SAFETY: The L1 table descriptor points to a live L2 table.
+        let l2_entry = unsafe { read_entry(l2_phys, l2_idx) };
+        if l2_entry & DESC_TYPE_MASK != DESC_TABLE {
+            return None;
+        }
+        Some((l2_phys, (l2_entry & ADDR_MASK) as usize))
+    }
+
     pub fn map_4k(
         &mut self,
         virt: usize,
@@ -189,15 +216,7 @@ impl PageTable {
             return Err("mmu: page already mapped");
         }
 
-        let access = if prot & PROT_WRITE != 0 {
-            AP_EL0_RW
-        } else {
-            AP_EL0_RO
-        };
-        let execute = if prot & PROT_EXEC != 0 { 0 } else { UXN };
-        let accessed = if prot == PROT_NONE { 0 } else { AF }; // TCR_EL1.HA is clear.
-        let flags =
-            DESC_PAGE | ATTR_INDX_NORMAL | SH_INNER | NG | PXN | access | execute | accessed;
+        let flags = DESC_PAGE | ATTR_INDX_NORMAL | SH_INNER | NG | user_page_permissions(prot);
         // SAFETY: All table frames are owned by `self` and indices are in bounds.
         unsafe {
             write_entry(l3_phys, l3_idx, (phys as u64) | flags);
@@ -211,6 +230,26 @@ impl PageTable {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "mprotect API before syscall wiring")]
+    pub fn protect_4k_asid(&mut self, virt: usize, prot: u32, asid: u16) -> Result<(), &'static str> {
+        if virt & (crate::platform::PAGE_SIZE - 1) != 0 || virt >= VA_SPACE_SIZE {
+            return Err("mmu: invalid page address");
+        }
+        let (l1_idx, l2_idx, l3_idx) = table_indices(virt);
+        let (_, l3_phys) = self.mapped_l3(l1_idx, l2_idx).ok_or("mmu: page not mapped")?;
+        // SAFETY: The L3 table is live and l3_idx is in bounds.
+        let entry = unsafe { read_entry(l3_phys, l3_idx) };
+        if entry & 1 == 0 {
+            return Err("mmu: page not mapped");
+        }
+
+        let updated = (entry & !(AP_MASK | UXN | AF)) | user_page_permissions(prot);
+        // SAFETY: &mut self exclusively owns the L3 table and l3_idx is in bounds.
+        unsafe { write_entry(l3_phys, l3_idx, updated) };
+        invalidate_4k_asid(virt, asid);
+        Ok(())
+    }
+
     pub fn unmap_4k(&mut self, virt: usize) -> Option<usize> {
         self.unmap_4k_asid(virt, 0)
     }
@@ -221,20 +260,9 @@ impl PageTable {
         }
 
         let (l1_idx, l2_idx, l3_idx) = table_indices(virt);
+        let (l2_phys, l3_phys) = self.mapped_l3(l1_idx, l2_idx)?;
         // SAFETY: `&mut self` owns `root_phys` and all descendant tables exclusively.
         unsafe {
-            let l1_entry = read_entry(self.root_phys, l1_idx);
-            if (l1_entry & DESC_TYPE_MASK) != DESC_TABLE {
-                return None;
-            }
-            let l2_phys = (l1_entry & ADDR_MASK) as usize;
-
-            let l2_entry = read_entry(l2_phys, l2_idx);
-            if (l2_entry & DESC_TYPE_MASK) != DESC_TABLE {
-                return None;
-            }
-            let l3_phys = (l2_entry & ADDR_MASK) as usize;
-
             let l3_entry = read_entry(l3_phys, l3_idx);
             if (l3_entry & DESC_TYPE_MASK) != DESC_PAGE {
                 return None;
@@ -252,15 +280,7 @@ impl PageTable {
                 write_entry(self.root_phys, l1_idx, 0);
             }
 
-            let operand = (u64::from(asid) << 48) | ((virt as u64 >> 12) & 0x0FFF_FFFF_FFFF);
-            asm!(
-                "dsb ishst",
-                "tlbi vae1is, {operand}",
-                "dsb ish",
-                "isb",
-                operand = in(reg) operand,
-                options(nostack, preserves_flags),
-            );
+            invalidate_4k_asid(virt, asid);
             if empty_l3 {
                 flush_asid(asid);
                 crate::pmm::free_frame(l3_phys);
@@ -278,29 +298,15 @@ impl PageTable {
         }
 
         let (l1_idx, l2_idx, l3_idx) = table_indices(virt);
-        // SAFETY: `&self` guarantees `root_phys` and all valid descendant table frames remain live.
-        unsafe {
-            let l1_entry = read_entry(self.root_phys, l1_idx);
-            if (l1_entry & DESC_TYPE_MASK) != DESC_TABLE {
-                return None;
-            }
-            let l2_phys = (l1_entry & ADDR_MASK) as usize;
-
-            let l2_entry = read_entry(l2_phys, l2_idx);
-            if (l2_entry & DESC_TYPE_MASK) != DESC_TABLE {
-                return None;
-            }
-            let l3_phys = (l2_entry & ADDR_MASK) as usize;
-
-            let l3_entry = read_entry(l3_phys, l3_idx);
-            if (l3_entry & DESC_TYPE_MASK) != DESC_PAGE {
-                return None;
-            }
-
-            let phys =
-                ((l3_entry & ADDR_MASK) as usize) | (virt & (crate::platform::PAGE_SIZE - 1));
-            Some((phys, l3_entry))
+        let (_, l3_phys) = self.mapped_l3(l1_idx, l2_idx)?;
+        // SAFETY: The L3 table is live and l3_idx is in bounds.
+        let l3_entry = unsafe { read_entry(l3_phys, l3_idx) };
+        if l3_entry & DESC_TYPE_MASK != DESC_PAGE {
+            return None;
         }
+
+        let phys = ((l3_entry & ADDR_MASK) as usize) | (virt & (crate::platform::PAGE_SIZE - 1));
+        Some((phys, l3_entry))
     }
 }
 
@@ -340,6 +346,21 @@ pub unsafe fn switch_ttbr0(ttbr0: u64) {
             "msr ttbr0_el1, {ttbr0}",
             "isb",
             ttbr0 = in(reg) ttbr0,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+fn invalidate_4k_asid(virt: usize, asid: u16) {
+    let operand = (u64::from(asid) << 48) | ((virt as u64 >> 12) & 0x0FFF_FFFF_FFFF);
+    // SAFETY: The barriers publish the PTE update and complete the broadcast EL1 invalidation.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vae1is, {operand}",
+            "dsb ish",
+            "isb",
+            operand = in(reg) operand,
             options(nostack, preserves_flags),
         );
     }
