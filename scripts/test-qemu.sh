@@ -102,6 +102,8 @@ run_shell_command() {
 }
 
 boot_one() {
+    run_command "netinfo"
+    run_command "ping 10.0.2.2 2"
     run_command "fsinfo"
     run_command "write persist.txt hello-aegis-fs"
     run_command "append persist.txt -v2"
@@ -237,6 +239,7 @@ run_boot() {
     fi
     feeder_pid=""
 
+    assert_contains "[net] virtio-net initialized mac="
     assert_contains "[fs] mounted AegisFS"
     assert_contains "[rng] virtio-rng initialized"
     assert_contains "Halting via PSCI..."
@@ -246,6 +249,18 @@ run_boot() {
 }
 
 run_boot boot1 boot_one
+if ! command_output "aegis> netinfo" | grep -Fq "10.0.2.15/24"; then
+    fail "expected guest IPv4 address from netinfo"
+fi
+ping_output=$(command_output "aegis> ping 10.0.2.2 2")
+for seq in 1 2; do
+    if ! printf '%s\n' "$ping_output" | grep -Eq "^64 bytes from 10\.0\.2\.2: icmp_seq=$seq time=[0-9]+ ms$"; then
+        fail "expected gateway ping reply for sequence $seq"
+    fi
+done
+if ! printf '%s\n' "$ping_output" | grep -Fxq "2 packets transmitted, 2 received, 0% packet loss"; then
+    fail "expected both gateway pings to succeed"
+fi
 assert_contains "AegisFS: 512 sectors"
 assert_line "hello-aegis-fs-v2"
 
@@ -400,4 +415,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
+echo "PASS: VirtIO-Net ARP and ICMP, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, and mmap reclamation"
