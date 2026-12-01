@@ -3,6 +3,8 @@ use core::arch::asm;
 use crate::user::{E2BIG, MAX_ARG_PAYLOAD, MAX_ARGS};
 
 const EC_SVC_AARCH64: u64 = 0x15;
+const EC_INSTR_ABORT_LOWER_EL: u64 = 0x20;
+const EC_DATA_ABORT_LOWER_EL: u64 = 0x24;
 const EC_BRK_AARCH64: u64 = 0x3C;
 
 // AArch64 SVC puts the syscall number in x8 and returns the result in x0.
@@ -31,6 +33,7 @@ const SYS_NETINFO: u64 = 216;
 const SYS_PING: u64 = 217;
 const SYS_UDP_SENDTO: u64 = 218;
 const SYS_UDP_RECVFROM: u64 = 219;
+const SYS_MPROTECT: u64 = 220;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -353,6 +356,10 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
             Ok(prot) => crate::user::sys_mmap(x0, x1, prot),
             Err(_) => EINVAL,
         },
+        SYS_MPROTECT => match u32::try_from(x2) {
+            Ok(prot) => crate::user::sys_mprotect(x0, x1, prot),
+            Err(_) => EINVAL,
+        },
         SYS_MUNMAP => crate::user::sys_munmap(x0, x1),
         SYS_GETPID => crate::user::sys_getpid(),
         SYS_SYSINFO => {
@@ -454,10 +461,14 @@ pub extern "C" fn handle_sync_exception(frame: &mut TrapFrame) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn handle_el0_sync(frame: &mut El0TrapFrame) {
-    crate::user::terminate_if_signaled();
     let esr = read_esr_el1();
     let ec = (esr >> 26) & 0x3F;
 
+    if matches!(ec, EC_INSTR_ABORT_LOWER_EL | EC_DATA_ABORT_LOWER_EL) && frame.spsr_el1 & 0x1f == 0 {
+        crate::user::handle_user_fault(ec, esr, read_far_el1());
+    }
+
+    crate::user::terminate_if_signaled();
     if ec == EC_SVC_AARCH64 {
         frame.regs[0] = dispatch_syscall(frame) as u64;
         crate::user::terminate_if_signaled();
