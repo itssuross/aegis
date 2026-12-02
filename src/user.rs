@@ -9,7 +9,7 @@ use crate::fd::{
 use crate::mmu::{PROT_EXEC, PROT_READ, PROT_WRITE, PageFlags, PageTable};
 use crate::pipe::{self, PipeHandle};
 use crate::platform::{PAGE_SIZE, phys_to_virt};
-use crate::scheduler::WaitQueue;
+use crate::scheduler::{ThreadState, WaitQueue};
 use crate::sync::IrqSpinLock;
 
 const ELF_HDR_SIZE: usize = 64;
@@ -31,7 +31,10 @@ const USER_MMAP_BASE: usize = 0x0100_0000;
 const USER_MMAP_LIMIT: usize = 0x1000_0000;
 const MAX_MMAP_PAGES_PER_PROC: usize = 64;
 const MAX_PROCS: usize = 16;
+const PROC_NAME_SIZE: usize = 44;
 const EXIT_HISTORY_LEN: usize = 32;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const MAX_SLEEP_NS: u64 = 60 * NANOS_PER_SEC;
 pub(crate) const MAX_ARGS: usize = 16;
 pub(crate) const MAX_ARG_PAYLOAD: usize = 1024;
 const SIGINT: usize = 2;
@@ -242,6 +245,7 @@ impl Drop for UserAddressSpace {
 struct Process {
     pid: usize,
     parent_pid: Option<usize>,
+    executable_name: [u8; PROC_NAME_SIZE],
     tid: Option<usize>,
     asid: u16,
     entry: usize,
@@ -911,12 +915,19 @@ fn write_initial_stack(stack_phys: usize, args: &[&str]) -> InitialStack {
 
 fn spawn_process(
     image: &[u8],
+    filename: Option<&str>,
     parent_pid: Option<usize>,
     args: &[&str],
     launch: Launch,
 ) -> Result<usize, &'static str> {
     let (mut addr_space, entry, stack_phys) = load_elf_image(image)?;
     let stack = write_initial_stack(stack_phys, args);
+    let mut executable_name = [0; PROC_NAME_SIZE];
+    if let Some(filename) = filename {
+        let name = filename.strip_prefix("./").unwrap_or(filename).as_bytes();
+        let len = name.len().min(executable_name.len() - 1);
+        executable_name[..len].copy_from_slice(&name[..len]);
+    }
 
     let (proc_idx, pid, ttbr0) = {
         let mut table = PROCESSES.lock();
@@ -947,6 +958,7 @@ fn spawn_process(
         table.procs[slot_idx] = Some(Process {
             pid,
             parent_pid,
+            executable_name,
             tid: None,
             asid,
             entry,
@@ -1077,7 +1089,7 @@ pub fn exec_elf<'a, S: ElfSource<'a>>(source: S) -> Result<i64, &'static str> {
     };
     let bytes = source.into_elf_bytes()?;
     validate_args(args)?;
-    let pid = spawn_process(bytes.as_slice(), None, args, launch)?;
+    let pid = spawn_process(bytes.as_slice(), path, None, args, launch)?;
     drop(bytes);
     wait_pid(pid)
 }
@@ -1098,6 +1110,7 @@ fn spawn_file(
     ensure_reaper_started()?;
     spawn_process(
         &bytes,
+        Some(filename),
         parent_pid,
         args.unwrap_or(&[filename]),
         Launch::Background,
@@ -1185,6 +1198,116 @@ pub fn sys_getpid() -> i64 {
         .lock()
         .by_tid(tid)
         .map_or(ESRCH, |proc| proc.pid as i64)
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct TimeSpec {
+    pub tv_sec: u64,
+    pub tv_nsec: u64,
+}
+
+const _: () = assert!(size_of::<TimeSpec>() == 16);
+
+#[allow(dead_code, reason = "called by the SVC dispatcher")]
+pub fn sys_clock_gettime(out: &mut TimeSpec) -> i64 {
+    let now = crate::timer::uptime_ns();
+    *out = TimeSpec {
+        tv_sec: now / NANOS_PER_SEC,
+        tv_nsec: now % NANOS_PER_SEC,
+    };
+    0
+}
+
+#[allow(dead_code, reason = "called by the SVC dispatcher")]
+pub fn sys_nanosleep(req: &TimeSpec) -> i64 {
+    if req.tv_nsec >= NANOS_PER_SEC {
+        return EINVAL;
+    }
+    let duration = req
+        .tv_sec
+        .saturating_mul(NANOS_PER_SEC)
+        .saturating_add(req.tv_nsec)
+        .min(MAX_SLEEP_NS);
+    let deadline = crate::timer::uptime_ns().saturating_add(duration);
+    let elapsed = crate::scheduler::sleep_until_ns(deadline);
+    terminate_if_signaled();
+    if elapsed { 0 } else { EINTR }
+}
+
+#[repr(C)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub state: u32,
+    pub pages: u32,
+    pub name_len: u32,
+    pub name: [u8; PROC_NAME_SIZE],
+}
+
+const _: () = assert!(size_of::<ProcInfo>() == 64);
+
+impl Default for ProcInfo {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            ppid: 0,
+            state: 0,
+            pages: 0,
+            name_len: 0,
+            name: [0; PROC_NAME_SIZE],
+        }
+    }
+}
+
+#[allow(dead_code, reason = "called by the SVC dispatcher")]
+pub fn sys_procinfo(index: usize, out: &mut ProcInfo) -> i64 {
+    loop {
+        let (pid, tid, mut info) = {
+            let table = PROCESSES.lock();
+            let Some(proc) = table
+                .procs
+                .iter()
+                .flatten()
+                .filter(|proc| !proc.completed)
+                .nth(index)
+            else {
+                return 0;
+            };
+            let name = proc.executable_name;
+            let name_len = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+            let pages = proc
+                .addr_space
+                .as_ref()
+                .map_or(0, |space| space.frames.len() + space.mmap_page_count);
+            let info = ProcInfo {
+                pid: proc.pid as u32,
+                ppid: proc.parent_pid.unwrap_or(0) as u32,
+                state: 2,
+                pages: pages as u32,
+                name_len: name_len as u32,
+                name,
+            };
+            (proc.pid, proc.tid, info)
+        };
+        if let Some(tid) = tid {
+            let state = crate::scheduler::task_state(tid);
+            if !PROCESSES
+                .lock()
+                .active(pid)
+                .is_some_and(|proc| proc.tid == Some(tid))
+            {
+                continue;
+            }
+            info.state = match state {
+                Some(ThreadState::Running) => 1,
+                Some(ThreadState::Blocked) => 3,
+                _ => 2,
+            };
+        }
+        *out = info;
+        return 1;
+    }
 }
 
 #[repr(C)]
