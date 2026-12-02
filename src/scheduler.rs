@@ -6,6 +6,7 @@ use crate::smp::{self, MAX_CPUS};
 use crate::sync::{IrqSpinLock, irq_restore, irq_save_disable};
 
 const MAX_THREADS: usize = MAX_CPUS + 12;
+const KERNEL_STACK_WORDS: usize = 2048;
 
 #[repr(C, align(16))]
 #[derive(Default, Clone, Copy)]
@@ -34,7 +35,7 @@ const _: () = assert!(core::mem::offset_of!(CpuContext, sp) == 96);
 const _: () = assert!(core::mem::offset_of!(CpuContext, q) == 112);
 const _: () = assert!(core::mem::offset_of!(CpuContext, fpsr) == 624);
 const _: () = assert!(core::mem::offset_of!(CpuContext, fpcr) == 632);
-const _: () = assert!(core::mem::align_of::<[u128; 1024]>() == 16);
+const _: () = assert!(core::mem::align_of::<[u128; KERNEL_STACK_WORDS]>() == 16);
 
 unsafe extern "C" {
     fn switch_context(prev: *mut CpuContext, next: *const CpuContext);
@@ -50,7 +51,7 @@ pub struct ThreadInfo {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ThreadState {
+pub enum ThreadState {
     Ready,
     Running,
     Blocked,
@@ -68,6 +69,12 @@ impl ThreadState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WakeDeadline {
+    Millis(u64),
+    Nanos(u64),
+}
+
 struct Thread {
     id: usize,
     name: &'static str,
@@ -75,12 +82,12 @@ struct Thread {
     pub pinned_cpu: Option<usize>,
     pub ttbr0: u64,
     state: ThreadState,
-    wake_tick_ms: Option<u64>,
+    wake_deadline: Option<WakeDeadline>,
     waiting_on: Option<&'static WaitQueue>,
     interrupted: bool,
     context: CpuContext,
     #[expect(dead_code, reason = "owns the stack backing the saved context")]
-    stack: Option<Box<[u128; 1024]>>,
+    stack: Option<Box<[u128; KERNEL_STACK_WORDS]>>,
 }
 
 struct Scheduler {
@@ -185,7 +192,7 @@ pub fn init() {
             } else {
                 ThreadState::Ready
             },
-            wake_tick_ms: None,
+            wake_deadline: None,
             waiting_on: None,
             interrupted: false,
             context: CpuContext::default(),
@@ -233,7 +240,7 @@ pub fn set_current_pinned(pinned: bool) {
 
 fn spawn_raw(name: &'static str, entry_addr: u64, arg: usize, ttbr0: u64) -> Option<usize> {
     // SAFETY: An array of u128 is valid with every byte set to zero.
-    let mut stack = unsafe { Box::<[u128; 1024]>::new_zeroed().assume_init() };
+    let mut stack = unsafe { Box::<[u128; KERNEL_STACK_WORDS]>::new_zeroed().assume_init() };
     let sp = stack.as_mut_ptr().wrapping_add(stack.len()) as u64;
     let context = CpuContext {
         x19: entry_addr,
@@ -259,7 +266,7 @@ fn spawn_raw(name: &'static str, entry_addr: u64, arg: usize, ttbr0: u64) -> Opt
         pinned_cpu: None,
         ttbr0,
         state: ThreadState::Ready,
-        wake_tick_ms: None,
+        wake_deadline: None,
         waiting_on: None,
         interrupted: false,
         context,
@@ -336,13 +343,23 @@ pub fn snapshot() -> [Option<ThreadInfo>; MAX_THREADS] {
     out
 }
 
+#[allow(dead_code, reason = "used by SYS_PROCINFO")]
+pub fn task_state(tid: usize) -> Option<ThreadState> {
+    SchedulerGuard::lock()
+        .state()
+        .threads
+        .get(tid)?
+        .as_ref()
+        .map(|thread| thread.state)
+}
+
 pub fn yield_now() {
     schedule(SchedulerGuard::lock(), ThreadState::Ready);
 }
 
 fn mark_ready(thread: &mut Thread) {
     thread.state = ThreadState::Ready;
-    thread.wake_tick_ms = None;
+    thread.wake_deadline = None;
     thread.waiting_on = None;
 }
 
@@ -443,17 +460,46 @@ pub fn sleep_ms(ms: u64) {
     let tid = scheduler.current[smp::cpu_id()];
     let thread = scheduler.threads[tid].as_mut().unwrap();
     if tid >= MAX_CPUS && !thread.interrupted {
-        thread.wake_tick_ms = Some(crate::timer::uptime_ms().saturating_add(ms));
+        let deadline = crate::timer::uptime_ms().saturating_add(ms);
+        thread.wake_deadline = Some(WakeDeadline::Millis(deadline));
+        schedule(guard, ThreadState::Blocked);
+    }
+}
+
+#[allow(dead_code, reason = "used by SYS_NANOSLEEP")]
+pub fn sleep_until_ns(deadline: u64) -> bool {
+    loop {
+        let mut guard = SchedulerGuard::lock();
+        let scheduler = guard.state();
+        let tid = scheduler.current[smp::cpu_id()];
+        let thread = scheduler.threads[tid].as_mut().unwrap();
+        if thread.interrupted {
+            return false;
+        }
+        if crate::timer::uptime_ns() >= deadline {
+            return true;
+        }
+        if tid < MAX_CPUS {
+            return false;
+        }
+        thread.wake_deadline = Some(WakeDeadline::Nanos(deadline));
         schedule(guard, ThreadState::Blocked);
     }
 }
 
 pub fn on_timer_tick() {
-    let now = crate::timer::uptime_ms();
+    let now_ms = crate::timer::uptime_ms();
+    let mut now_ns = None;
     let mut guard = SchedulerGuard::lock();
     for thread in guard.state().threads.iter_mut().flatten() {
         if thread.state == ThreadState::Blocked
-            && thread.wake_tick_ms.is_some_and(|deadline| deadline <= now)
+            && match thread.wake_deadline {
+                Some(WakeDeadline::Millis(deadline)) => deadline <= now_ms,
+                Some(WakeDeadline::Nanos(deadline)) => {
+                    deadline <= *now_ns.get_or_insert_with(crate::timer::uptime_ns)
+                }
+                None => false,
+            }
         {
             mark_ready(thread);
         }
