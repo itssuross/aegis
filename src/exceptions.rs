@@ -34,6 +34,9 @@ const SYS_PING: u64 = 217;
 const SYS_UDP_SENDTO: u64 = 218;
 const SYS_UDP_RECVFROM: u64 = 219;
 const SYS_MPROTECT: u64 = 220;
+const SYS_NANOSLEEP: u64 = 221;
+const SYS_CLOCK_GETTIME: u64 = 222;
+const SYS_PROCINFO: u64 = 223;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -400,6 +403,36 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
             udp_recvfrom_to_user(x0 as u16, x1, x2.min(crate::net::MAX_UDP_PAYLOAD), x3)
         }
         SYS_UPTIME_MS => crate::timer::uptime_ms() as i64,
+        SYS_NANOSLEEP => {
+            if !user_ptr_readable(x0, size_of::<crate::user::TimeSpec>()) {
+                return EFAULT;
+            }
+            // SAFETY: The full request fits in readable pages owned by the caller.
+            let req = unsafe { (x0 as *const crate::user::TimeSpec).read_unaligned() };
+            crate::user::sys_nanosleep(&req)
+        }
+        SYS_CLOCK_GETTIME => {
+            if !user_ptr_writable(x0, size_of::<crate::user::TimeSpec>()) {
+                return EFAULT;
+            }
+            let mut time = crate::user::TimeSpec::default();
+            let result = crate::user::sys_clock_gettime(&mut time);
+            // SAFETY: The full timestamp fits in writable pages owned by the caller.
+            unsafe { (x0 as *mut crate::user::TimeSpec).write_unaligned(time) };
+            result
+        }
+        SYS_PROCINFO => {
+            if !user_ptr_writable(x1, size_of::<crate::user::ProcInfo>()) {
+                return EFAULT;
+            }
+            let mut info = crate::user::ProcInfo::default();
+            let result = crate::user::sys_procinfo(x0, &mut info);
+            if result == 1 {
+                // SAFETY: The full process record fits in writable pages owned by the caller.
+                unsafe { (x1 as *mut crate::user::ProcInfo).write_unaligned(info) };
+            }
+            result
+        }
         SYS_EXIT => crate::user::exit_to_el1(x0 as i32),
         SYS_SCHED_YIELD => {
             crate::scheduler::yield_now();
