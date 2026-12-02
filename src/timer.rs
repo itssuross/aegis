@@ -4,7 +4,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const TICK_HZ: u64 = 100;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static START_COUNTER: AtomicU64 = AtomicU64::new(u64::MAX);
 static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn read_cntpct() -> u64 {
+    let count: u64;
+    // SAFETY: Reading `CNTPCT_EL0` is valid at EL1.
+    unsafe {
+        asm!("isb", "mrs {}, cntpct_el0", out(reg) count, options(nomem, nostack, preserves_flags));
+    }
+    count
+}
 
 #[inline]
 fn read_cntfrq() -> u64 {
@@ -47,6 +58,12 @@ pub fn init() {
 }
 
 pub fn init_cpu() {
+    let _ = START_COUNTER.compare_exchange(
+        u64::MAX,
+        read_cntpct(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
     reload();
     write_cntp_ctl(1); // ENABLE=1, IMASK=0
 }
@@ -69,6 +86,14 @@ pub fn ticks() -> u64 {
 
 pub fn uptime_ms() -> u64 {
     (ticks() * 1000) / TICK_HZ
+}
+
+#[allow(dead_code, reason = "used by monotonic deadlines and SYS_CLOCK_GETTIME")]
+pub fn uptime_ns() -> u64 {
+    let start = START_COUNTER.load(Ordering::Relaxed);
+    let elapsed = read_cntpct().saturating_sub(start);
+    let nanos = u128::from(elapsed) * 1_000_000_000 / u128::from(read_cntfrq());
+    nanos.min(u128::from(u64::MAX)) as u64
 }
 
 pub fn frequency_hz() -> u64 {
