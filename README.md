@@ -1,10 +1,12 @@
-# Aegis v0.12.0
+# Aegis v0.13.0
 
 ## Overview & Design Constraints
 
 Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on QEMU's `virt` machine. It runs across 4 Cortex-A72 SMP cores at `EL1`, exposes an interactive shell over the PL011 serial console, and executes concurrent, isolated `EL0` ELF64 user programs with per-process 4 KiB virtual address spaces.
 
-- **v0.12.0** builds with stable Rust and enables FP/SIMD on every core. Thread context switches and exception trap frames preserve all 32 NEON registers (`q0`–`q31`) along with `FPCR` and `FPSR`.
+- **v0.13.0** exposes nanosecond monotonic uptime and interruptible deadline sleeps to EL0 via `SYS_CLOCK_GETTIME` (222) and `SYS_NANOSLEEP` (221). The scheduler uses 32 KiB kernel stacks. `sleep.elf` accepts positive durations in milliseconds or seconds.
+- `SYS_PROCINFO` (223) exposes active EL0 processes to `ps.elf`. In `sh.elf`, a trailing `&` starts a command or pipeline in the background. Use `jobs` to list active jobs and `wait [pid]` to wait for one or all jobs.
+- Aegis builds with stable Rust and enables FP/SIMD on every core. Thread context switches and exception trap frames preserve all 32 NEON registers (`q0`–`q31`) along with `FPCR` and `FPSR`.
 - `SYS_MMAP`, `SYS_MUNMAP`, and `SYS_MPROTECT` (220) manage dynamic `EL0` pages. Instruction and data aborts from `EL0` terminate the faulting process with SIGSEGV status `-139` and leave the kernel running. Process teardown reclaims remaining mappings, including those of faulting children. `memtest.elf` checks mapping, permission changes, and child fault recovery.
 - The SMP-safe VirtIO-Net driver uses split RX and TX virtqueues and a zero-allocation Ethernet, ARP, IPv4, ICMP, and UDP stack. The kernel shell provides `netinfo` and `ping`. EL0 programs use `SYS_NETINFO` (216), `SYS_PING` (217), `SYS_UDP_SENDTO` (218), and `SYS_UDP_RECVFROM` (219). The `sh.elf` built-in `netinfo` reports the guest network configuration, and `ping.elf` sends ICMP echo requests.
 - `SYS_SYSINFO` supplies memory, CPU, and uptime telemetry to `free.elf`. The `sh.elf` built-in `pid` prints the caller's process ID via `SYS_GETPID`.
@@ -31,10 +33,10 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/allocator.rs`](src/allocator.rs) | Implements the global heap allocator with an address-ordered free list, block coalescing, and allocation statistics. |
 | [`src/sync.rs`](src/sync.rs) | Provides IRQ-safe `IrqSpinLock` synchronization and interrupt save/restore helpers. |
 | [`src/exceptions.S`](src/exceptions.S) | Defines EL1 and EL0 exception vectors, saves and restores trap frames including `q0`–`q31`, `FPCR`, and `FPSR`, and enters EL0 with `argc` in `x0` and `argv` in `x1`. |
-| [`src/exceptions.rs`](src/exceptions.rs) | Defines the EL1 and EL0 trap frame layouts, including NEON and FP state. Dispatches timer and UART interrupts and EL0 syscalls, including `SYS_MPROTECT`. Validates user buffers with `AT S1E0R` and `AT S1E0W`, delivers pending signals at EL0 exception return, and routes EL0 instruction and data aborts to process teardown. |
+| [`src/exceptions.rs`](src/exceptions.rs) | Defines the EL1 and EL0 trap frame layouts, including NEON and FP state. Dispatches timer and UART interrupts and EL0 syscalls, including `SYS_MPROTECT`, `SYS_NANOSLEEP`, `SYS_CLOCK_GETTIME`, and `SYS_PROCINFO`. Validates user buffers with `AT S1E0R` and `AT S1E0W`, delivers pending signals at EL0 exception return, and routes EL0 instruction and data aborts to process teardown. |
 | [`src/gic.rs`](src/gic.rs) | Configures the GICv2 distributor (routing UART0 SPI to Core 0), initializes banked per-core CPU interfaces and timer PPIs, and acknowledges and completes interrupts. |
-| [`src/timer.rs`](src/timer.rs) | Programs each core's EL1 physical timer for 100 Hz ticks, updates per-core tick and idle counters, and tracks global millisecond uptime on Core 0. |
-| [`src/scheduler.rs`](src/scheduler.rs) | Manages kernel and `EL0` threads across all 4 SMP cores with per-core idle threads, per-task `TTBR0_EL1` switching, `spawn_with_ttbr0`, `join`, sleep timers, `WaitQueue` blocking, and IRQ-safe preemptive round-robin scheduling. Defines the thread context layout, including NEON and FP state. |
+| [`src/timer.rs`](src/timer.rs) | Programs each core's EL1 physical timer for 100 Hz ticks, updates per-core tick and idle counters, and tracks global millisecond uptime on Core 0. Computes nanosecond monotonic uptime from the architectural counter and its frequency. |
+| [`src/scheduler.rs`](src/scheduler.rs) | Manages kernel and `EL0` threads across all 4 SMP cores with 32 KiB kernel stacks for spawned threads, per-core idle threads, per-task `TTBR0_EL1` switching, `spawn_with_ttbr0`, `join`, `WaitQueue` blocking, and IRQ-safe preemptive round-robin scheduling. Checks millisecond and nanosecond deadlines on timer ticks, supports interruptible wakeups, and exposes task state queries. Defines the thread context layout, including NEON and FP state. |
 | [`src/context.S`](src/context.S) | Saves and restores thread contexts including `q0`–`q31`, `FPCR`, and `FPSR`, and enters new threads through a trampoline. |
 | [`src/uart.rs`](src/uart.rs) | Drives PL011 serial I/O, queues received bytes in a ring buffer, and routes Ctrl-C (`0x03`) to the foreground EL0 child as SIGINT. |
 | [`src/virtio.rs`](src/virtio.rs) | Discovers VirtIO MMIO v2 devices and implements split virtqueue descriptor management. |
@@ -45,10 +47,10 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/fs.rs`](src/fs.rs) | Mounts AegisFS (`AEGISFS1`), manages directory sectors and contiguous file extents, and provides indexed enumeration of active files through `entry_at`. |
 | [`src/fd.rs`](src/fd.rs) | Manages console, AegisFS, and pipe descriptors. Implements `dup2` and table cloning, copying each file's access flags and current byte offset. |
 | [`src/pipe.rs`](src/pipe.rs) | Implements SMP-safe IPC with bounded 1024-byte ring buffers, blocking reads and writes, and reference-counted endpoint cloning. Readers see EOF after the last writer closes. Writers receive `EPIPE` after the last reader closes. |
-| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X` ELF mappings, and an unmapped stack guard. Builds the initial argument stack, clones descriptors on spawn, tracks dynamic mappings and their permissions, and reclaims them during teardown. Reports EL0 instruction and data aborts to the parent as exit status `-139`. Handles process IDs, system telemetry, network configuration, ICMP echo, and UDP syscalls. |
+| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X` ELF mappings, and an unmapped stack guard. Builds the initial argument stack, clones descriptors on spawn, tracks dynamic mappings and their permissions, and reclaims them during teardown. Reports EL0 instruction and data aborts to the parent as exit status `-139`. Implements monotonic clock and sleep syscalls and enumerates active processes with PID, parent PID, state, page count, and executable name. Handles system telemetry, network configuration, ICMP echo, and UDP syscalls. |
 | [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for entropy, AegisFS file operations, system telemetry, and foreground and background ELF execution. Provides `netinfo` and `ping` over VirtIO-Net. |
 | [`user/hello.rs`](user/hello.rs) | Freestanding `EL0` userspace demo program linked at `0x0040_0000` exercising `SYS_WRITE`, `SYS_SLEEP_MS`, `SYS_SCHED_YIELD`, and `SYS_EXIT`. |
-| [`user/sh.rs`](user/sh.rs) | Interactive `EL0` shell linked as `sh.elf`. Forwards arguments to ELF commands, connects pipeline stages through inherited descriptors, redirects I/O, and provides built-ins including `netinfo`, `pid`, `kill`, and `ls`. |
+| [`user/sh.rs`](user/sh.rs) | Interactive `EL0` shell linked as `sh.elf`. Forwards arguments, connects pipeline stages through inherited descriptors, redirects I/O, and tracks up to eight background jobs. Checks for completed jobs before each prompt and provides `jobs` and `wait` to manage them. |
 | [`user/wc.rs`](user/wc.rs) | Freestanding `wc.elf` filter that prints newline, whitespace-delimited word, and byte counts for standard input. |
 | [`user/echo.rs`](user/echo.rs) | Freestanding `echo.elf` utility that writes its arguments separated by spaces and ends with a newline. |
 | [`user/cat.rs`](user/cat.rs) | Freestanding `cat.elf` utility that streams its file arguments or standard input to standard output. |
@@ -56,6 +58,8 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`user/free.rs`](user/free.rs) | Freestanding `free.elf` utility that prints total, used, and free PMM frames and KiB, online CPUs, and uptime in milliseconds using `SYS_SYSINFO`. |
 | [`user/memtest.rs`](user/memtest.rs) | Freestanding `memtest.elf` utility that checks mapping, unmapping, and read-only and read-write permission changes. Spawns a child that writes to a read-only page, checks that `SYS_WAITPID` returns `-139`, and leaves a two-page mapping for process teardown. |
 | [`user/ping.rs`](user/ping.rs) | Freestanding `ping.elf` utility that uses `SYS_PING` to print ICMP echo reply times and packet loss. |
+| [`user/ps.rs`](user/ps.rs) | Freestanding `ps.elf` utility that lists active EL0 processes using `SYS_PROCINFO` and reports memory in KiB. |
+| [`user/sleep.rs`](user/sleep.rs) | Freestanding `sleep.elf` utility that parses a positive duration and samples `SYS_CLOCK_GETTIME` before and after waiting with `SYS_NANOSLEEP`. |
 | [`linker.ld`](linker.ld) | Links the kernel at `0xFFFF_FF80_4008_0000`, derives physical load addresses and a physical boot entry at `0x4008_0000`, and reserves space for the boot stack and 16 MiB heap. |
 
 ## QEMU `virt` Memory Map
@@ -115,6 +119,9 @@ At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `
 | `218` | `SYS_UDP_SENDTO` | `x0=dst_ip_be`, `x1=src_port`, `x2=dst_port`, `x3=buf_ptr`, `x4=len` | Sends up to 512 bytes using `u16` ports. Returns bytes sent, `-19` (`ENODEV`), `-22` (`EINVAL`), or `-14` (`EFAULT`). |
 | `219` | `SYS_UDP_RECVFROM` | `x0=local_port`, `x1=buf_ptr`, `x2=cap`, `x3=meta_ptr` | Dequeues a datagram for the `u16` port and copies up to `cap` bytes, capped at 512. An optional nonzero `meta_ptr` receives `[src_ip_be, src_port as u32]`. Returns bytes copied, `0` if the queue has no datagram for the port, `-19` (`ENODEV`), or `-14` (`EFAULT`). |
 | `220` | `SYS_MPROTECT` | `x0=addr`, `x1=len`, `x2=prot` | Changes permissions for a fully mapped dynamic range starting at a page-aligned address. Returns `0` or negative errno. |
+| `221` | `SYS_NANOSLEEP` | `x0=req_ptr` | Reads a 16-byte C-layout `TimeSpec` with `tv_sec: u64` and `tv_nsec: u64`. Requires `tv_nsec < 1_000_000_000` and caps each request at 60 seconds. Returns `0` on deadline completion or negative errno. |
+| `222` | `SYS_CLOCK_GETTIME` | `x0=time_ptr` | Writes monotonic uptime as seconds and nanoseconds into a `TimeSpec`. Returns `0` or negative errno. |
+| `223` | `SYS_PROCINFO` | `x0=index`, `x1=info_ptr` | Writes a 64-byte C-layout `ProcInfo` for the zero-based active EL0 process index. Fields in order are `pid`, `ppid`, `state`, `pages`, and `name_len` as `u32`, followed by `name: [u8; 44]`. States are running (`1`), ready (`2`), and blocked (`3`). Returns `1` for a record, `0` at the end, or negative errno. |
 
 IPv4 syscall arguments and UDP source metadata use the numeric `u32` value from `u32::from_be_bytes(ip_octets)`. `NetInfo` reports the QEMU user-mode network configuration with guest IPv4 `10.0.2.15/24` and gateway `10.0.2.2`.
 
@@ -132,7 +139,7 @@ brew install qemu
 cargo run
 ```
 
-`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, `memtest.elf`, and `ping.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, VirtIO-RNG, and VirtIO-Net with user-mode networking. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
+`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, `memtest.elf`, `ping.elf`, `ps.elf`, and `sleep.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, VirtIO-RNG, and VirtIO-Net with user-mode networking. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
 
 Build an optimized image with `cargo build --release`. The ELF binary is written to `target/aarch64-unknown-none/release/aegis`.
 
@@ -147,7 +154,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M \
   -kernel target/aarch64-unknown-none/release/aegis
 ```
 
-The QEMU regression suite builds both profiles and checks v0.12.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, directory enumeration, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. It checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also runs `pid`, `free.elf`, and `memtest.elf` from `sh>`. After the expected child fault and `[memtest] ok`, it exits the user shell and checks that `meminfo` reports zero used PMM frames before halt.
+The QEMU regression suite builds both profiles and checks v0.13.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, directory enumeration, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. It checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also verifies `pid`, `free.elf`, `memtest.elf` fault recovery, `ps.elf`, and foreground and background `sleep.elf` runs. After exercising `jobs`, `kill`, and `wait`, it exits the user shell and checks that `meminfo` reports zero used PMM frames before halt.
 
 ```sh
 ./scripts/test-qemu.sh
@@ -178,6 +185,10 @@ The QEMU regression suite builds both profiles and checks v0.12.0 `info` output,
 | `exec <file> [&]` | Loads and runs an `EL0` ELF64 binary from AegisFS. Append `&` to spawn in the background and return immediately with its PID. |
 | `exec sh.elf` | Opens the interactive `EL0` shell at `sh>`. |
 | `pid` | Prints `[sh] pid=<pid>` from `sh>`. |
+| `ps.elf` | Lists active EL0 processes with PID, parent PID, state, memory in KiB, and executable name. |
+| `sleep.elf <duration>[ms\|s]` | Sleeps for a positive integer duration. A bare number or `ms` suffix specifies milliseconds, and `s` specifies seconds. |
+| `jobs` | Lists active background jobs by PID from `sh>`. |
+| `wait [pid]` | Waits for the specified background job or for every tracked job and reports each exit status. |
 | `free.elf` | Prints physical memory usage, online CPU count, and uptime from `sh>`. |
 | `memtest.elf` | Verifies dynamic mapping, unmapping, permission changes, and recovery from a child data abort with status `-139`. Prints `[memtest] ok` on success. |
 | `ping.elf [ip] [N]` | Sends ICMP echo requests from `sh>` with the same defaults as the kernel `ping` command. Exits successfully if any reply arrives. |
@@ -193,8 +204,14 @@ At `sh>`, use `help` to list built-ins and syntax. Run ELF files with whitespace
 
 Use `|` to connect stages, `<` to read from a file, `>` to create or truncate an output file, and `>>` to append. Built-ins and ELF programs can share a pipeline. `cat` reads standard input when the pipeline or a redirection supplies it. Pipeline length depends on the available kernel process and scheduler slots.
 
+Append a separate `&` token to run a command or pipeline in the background. The shell prints `[bg] pid=<pid>` and returns to the prompt. A pipeline uses its final stage's PID as the job ID and reports that stage's status after all stages finish. Background standard input starts at EOF unless redirected. The shell reports completed jobs as `[done] pid=<pid> status=<status>`. On `exit` it reaps finished jobs and leaves running jobs active. The kernel's current Ctrl-C routing can signal a background child while the shell is idle.
+
 ```text
 sh> ls.elf
+sh> ps.elf
+sh> sleep.elf 1s &
+sh> jobs
+sh> wait
 sh> echo.elf alpha beta gamma | wc.elf
 1 3 17
 sh> cat.elf motd.txt | wc.elf > wc.out
