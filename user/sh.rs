@@ -14,7 +14,6 @@ const SYS_OPEN: u64 = 201;
 const SYS_PIPE: u64 = 202;
 const SYS_SPAWN: u64 = 203;
 const SYS_WAITPID: u64 = 204;
-const SYS_UPTIME_MS: u64 = 205;
 const SYS_UNLINK: u64 = 206;
 const SYS_FSINFO: u64 = 207;
 const SYS_DUP2: u64 = 208;
@@ -23,6 +22,8 @@ const SYS_KILL: u64 = 210;
 const SYS_READDIR: u64 = 211;
 const SYS_GETPID: u64 = 214;
 const SYS_NETINFO: u64 = 216;
+const SYS_CLOCK_GETTIME: u64 = 222;
+const SYS_PROCINFO: u64 = 223;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -38,6 +39,7 @@ const WORKER_COMMAND: usize = 13;
 const SAVED_STDIN: usize = 14;
 const SAVED_STDOUT: usize = 15;
 const MAX_PIPELINE_STAGES: usize = 15;
+const MAX_BG_JOBS: usize = 8;
 const LINE_BUF_LEN: usize = 128;
 const MAX_ARGS: usize = 16;
 const NAME_CAPACITY: usize = 48;
@@ -54,6 +56,26 @@ struct NetInfo {
 }
 
 const _: () = assert!(size_of::<NetInfo>() == 20);
+
+#[repr(C)]
+#[derive(Default)]
+struct TimeSpec {
+    tv_sec: u64,
+    tv_nsec: u64,
+}
+
+#[repr(C)]
+struct ProcInfo {
+    pid: u32,
+    ppid: u32,
+    state: u32,
+    pages: u32,
+    name_len: u32,
+    name: [u8; 44],
+}
+
+const _: () = assert!(size_of::<TimeSpec>() == 16);
+const _: () = assert!(size_of::<ProcInfo>() == 64);
 
 // SAFETY: Callers must supply arguments and valid buffers for the selected syscall.
 unsafe fn syscall(number: u64, arg0: usize, arg1: usize, arg2: usize, arg3: usize) -> i64 {
@@ -154,9 +176,14 @@ fn sys_waitpid(pid: usize) -> i64 {
     unsafe { syscall(SYS_WAITPID, pid, 0, 0, 0) }
 }
 
-fn sys_uptime_ms() -> u64 {
-    // SAFETY: This syscall takes no arguments.
-    unsafe { syscall(SYS_UPTIME_MS, 0, 0, 0, 0) as u64 }
+fn sys_clock_gettime(time: &mut TimeSpec) -> i64 {
+    // SAFETY: x0 points to a writable record with the kernel's TimeSpec layout.
+    unsafe { syscall(SYS_CLOCK_GETTIME, time as *mut TimeSpec as usize, 0, 0, 0) }
+}
+
+fn sys_procinfo(index: usize, info: &mut ProcInfo) -> i64 {
+    // SAFETY: x1 points to a writable record with the kernel's ProcInfo layout.
+    unsafe { syscall(SYS_PROCINFO, index, info as *mut ProcInfo as usize, 0, 0) }
 }
 
 fn sys_getpid() -> i64 {
@@ -284,10 +311,17 @@ fn netinfo() {
     let mut info = NetInfo::default();
     let result = sys_netinfo(&mut info);
     if result < 0 {
-        let _ = writeln!(Output(STDOUT), "netinfo: cannot get interface status ({result})");
+        let _ = writeln!(
+            Output(STDOUT),
+            "netinfo: cannot get interface status ({result})"
+        );
         return;
     }
-    let status = if info.available != 0 { "up" } else { "unavailable" };
+    let status = if info.available != 0 {
+        "up"
+    } else {
+        "unavailable"
+    };
     let [a, b, c, d, e, f] = info.mac;
     let ip = Ipv4Addr::from(info.ip);
     let prefix = u32::from_be_bytes(info.netmask).count_ones();
@@ -390,6 +424,143 @@ impl Child {
     }
 }
 
+struct Job {
+    pids: [usize; MAX_PIPELINE_STAGES],
+    len: usize,
+}
+
+impl Job {
+    const fn new() -> Self {
+        Self {
+            pids: [0; MAX_PIPELINE_STAGES],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, pid: usize) {
+        self.pids[self.len] = pid;
+        self.len += 1;
+    }
+
+    fn children(&self) -> &[usize] {
+        &self.pids[..self.len]
+    }
+
+    fn pid(&self) -> Option<usize> {
+        self.children().last().copied()
+    }
+
+    fn wait(&mut self) -> i64 {
+        let mut status = 0;
+        for &pid in self.children() {
+            status = sys_waitpid(pid);
+        }
+        self.len = 0;
+        status
+    }
+
+    fn reap(&mut self) {
+        if let Some(pid) = self.pid() {
+            let status = self.wait();
+            let _ = writeln!(Output(STDOUT), "[done] pid={pid} status={status}");
+        }
+    }
+}
+
+struct BackgroundJobs([Job; MAX_BG_JOBS]);
+
+impl BackgroundJobs {
+    const fn new() -> Self {
+        Self([const { Job::new() }; MAX_BG_JOBS])
+    }
+
+    fn add(&mut self, slot: usize, job: Job) {
+        if let Some(pid) = job.pid() {
+            self.0[slot] = job;
+            let _ = writeln!(Output(STDOUT), "[bg] pid={pid}");
+        }
+    }
+
+    fn active_jobs(&self) -> Option<[bool; MAX_BG_JOBS]> {
+        let mut active = [false; MAX_BG_JOBS];
+        let mut info = ProcInfo {
+            pid: 0,
+            ppid: 0,
+            state: 0,
+            pages: 0,
+            name_len: 0,
+            name: [0; 44],
+        };
+        for index in 0.. {
+            match sys_procinfo(index, &mut info) {
+                0 => return Some(active),
+                1 => {}
+                _ => return None,
+            }
+            for (job, active) in self.0.iter().zip(&mut active) {
+                *active |= job.children().contains(&(info.pid as usize));
+            }
+        }
+        Some(active)
+    }
+
+    fn reap_finished(&mut self) {
+        if self.0.iter().all(|job| job.len == 0) {
+            return;
+        }
+        let Some(first) = self.active_jobs() else {
+            return;
+        };
+        if self
+            .0
+            .iter()
+            .zip(first)
+            .all(|(job, active)| active || job.len == 0)
+        {
+            return;
+        }
+        let Some(second) = self.active_jobs() else {
+            return;
+        };
+        for (job, (first, second)) in self.0.iter_mut().zip(first.into_iter().zip(second)) {
+            if !first && !second {
+                job.reap();
+            }
+        }
+    }
+
+    fn list(&mut self) {
+        self.reap_finished();
+        for pid in self.0.iter().filter_map(Job::pid) {
+            let _ = writeln!(Output(STDOUT), "[bg] pid={pid}");
+        }
+    }
+
+    fn wait(&mut self, arg: &str) {
+        let arg = arg.trim_end();
+        if arg.is_empty() {
+            for job in &mut self.0 {
+                job.reap();
+            }
+            return;
+        }
+        let Ok(pid) = arg.parse::<usize>() else {
+            print("usage: wait [pid]\n");
+            return;
+        };
+        if let Some(job) = self.0.iter_mut().find(|job| job.pid() == Some(pid)) {
+            job.reap();
+        } else {
+            let _ = writeln!(Output(STDERR), "wait: unknown background pid {pid}");
+        }
+    }
+
+    fn exit(&mut self, code: i32) -> ! {
+        self.reap_finished();
+        sys_exit(code)
+    }
+}
+
 fn rand(arg: &str) {
     let count = if arg.is_empty() {
         Some(4)
@@ -453,11 +624,20 @@ fn pipetest() {
     }
 }
 
-fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child> {
+fn split_command(line: &str) -> (&str, &str) {
     let line = line.trim_start();
     let end = line.find(char::is_whitespace).unwrap_or(line.len());
     let (command, rest) = line.split_at(end);
-    let arg = rest.trim_start();
+    (command, rest.trim_start())
+}
+
+fn execute_stage(
+    line: &str,
+    has_input: bool,
+    interactive: bool,
+    jobs: Option<&mut BackgroundJobs>,
+) -> Option<Child> {
+    let (command, arg) = split_command(line);
 
     match command {
         "" => {}
@@ -465,7 +645,8 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
             "help\necho <text>\nfsinfo\nls\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
             "uptime\npid\nnetinfo\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
-            "<file.elf> [args ...]\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\n",
+            "jobs\nwait [pid]\n",
+            "<file.elf> [args ...]\ncmd1 | cmd2\ncmd < infile > outfile\ncmd >> outfile\ncmd &\n",
         )),
         "echo" => {
             print(arg);
@@ -504,7 +685,14 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
             }
         }
         "uptime" => {
-            let _ = writeln!(Output(STDOUT), "uptime: {} ms", sys_uptime_ms());
+            let mut time = TimeSpec::default();
+            let result = sys_clock_gettime(&mut time);
+            if result == 0 {
+                let millis = time.tv_sec * 1_000 + time.tv_nsec / 1_000_000;
+                let _ = writeln!(Output(STDOUT), "uptime: {millis} ms");
+            } else {
+                let _ = writeln!(Output(STDERR), "uptime: cannot read clock ({result})");
+            }
         }
         "pid" => {
             let pid = sys_getpid();
@@ -521,12 +709,27 @@ fn execute_stage(line: &str, has_input: bool, interactive: bool) -> Option<Child
             return spawn(path, args, true);
         }
         "kill" => kill(arg),
-        "pipetest" => pipetest(),
-        "exit" if arg.is_empty() => sys_exit(0),
-        "exit" => match arg.trim_end().parse() {
-            Ok(code) => sys_exit(code),
-            Err(_) => print("usage: exit [code]\n"),
+        "jobs" if !arg.is_empty() => print("usage: jobs\n"),
+        "jobs" | "wait" => match jobs {
+            Some(jobs) if command == "jobs" => jobs.list(),
+            Some(jobs) => jobs.wait(arg),
+            None => {
+                let _ = writeln!(Output(STDERR), "{command}: requires the interactive shell");
+            }
         },
+        "pipetest" => pipetest(),
+        "exit" => {
+            let code = if arg.is_empty() {
+                Ok(0)
+            } else {
+                arg.trim_end().parse()
+            };
+            match (code, jobs) {
+                (Ok(code), Some(jobs)) => jobs.exit(code),
+                (Ok(code), None) => sys_exit(code),
+                (Err(_), _) => print("usage: exit [code]\n"),
+            }
+        }
         _ if command.ends_with(".elf") => return spawn(command, arg, false),
         _ => {
             let _ = Output(STDERR).write_str("unknown command (type 'help')\n");
@@ -627,7 +830,8 @@ fn launch_stage(
     stage: Stage<'_>,
     input: Option<Fd>,
     has_next: bool,
-) -> Result<(usize, Option<Fd>), &'static str> {
+    background: bool,
+) -> Result<(Option<usize>, Option<Fd>), &'static str> {
     let has_input = input.is_some() || stage.input.is_some();
     if let Some(reader) = input {
         reader.move_to(STDIN)?;
@@ -641,6 +845,19 @@ fn launch_stage(
     }
     stage.redirect()?;
 
+    if background {
+        if !has_input {
+            let (reader, writer) = new_pipe()?;
+            drop(writer);
+            reader.move_to(STDIN)?;
+        }
+        let (command, _) = split_command(stage.command);
+        if !has_next && (command == "run" || command.ends_with(".elf")) {
+            let child = execute_stage(stage.command, has_input, false, None);
+            return Ok((child.map(|child| child.pid), None));
+        }
+    }
+
     let (reader, writer) = new_pipe()?;
     let command = Fd::duplicate(reader.0, WORKER_COMMAND)?;
     drop(reader);
@@ -653,22 +870,22 @@ fn launch_stage(
         let _ = writeln!(Output(STDERR), "[sh] cannot start pipeline stage ({pid})");
         return Err("pipeline launch failed");
     }
-    Ok((pid as usize, next))
+    Ok((Some(pid as usize), next))
 }
 
-fn run_pipeline(line: &str, saved: &SavedStdio) {
+fn launch_pipeline(line: &str, saved: &SavedStdio, background: bool, job: &mut Job) {
     let mut stages = line.split('|').peekable();
-    let mut pids = [0; MAX_PIPELINE_STAGES];
-    let mut count = 0;
     let mut input = None;
     while let Some(stage) = stages.next() {
-        let result = Stage::parse(stage)
-            .and_then(|stage| launch_stage(stage, input.take(), stages.peek().is_some()));
+        let result = Stage::parse(stage).and_then(|stage| {
+            launch_stage(stage, input.take(), stages.peek().is_some(), background)
+        });
         saved.restore();
         match result {
             Ok((pid, next)) => {
-                pids[count] = pid;
-                count += 1;
+                if let Some(pid) = pid {
+                    job.push(pid);
+                }
                 input = next;
             }
             Err(error) => {
@@ -677,16 +894,17 @@ fn run_pipeline(line: &str, saved: &SavedStdio) {
             }
         }
     }
-    drop(input);
-    for &pid in &pids[..count] {
-        let _ = sys_waitpid(pid);
-    }
 }
 
-fn execute(line: &str) {
-    if line.trim().is_empty() {
+fn execute(line: &str, jobs: &mut BackgroundJobs) {
+    let line = line.trim_end();
+    if line.is_empty() {
         return;
     }
+    let background = line
+        .strip_suffix('&')
+        .filter(|command| command.is_empty() || command.ends_with(char::is_whitespace));
+    let line = background.unwrap_or(line);
     let mut count = 0;
     for stage in line.split('|') {
         if let Err(error) = Stage::parse(stage) {
@@ -699,12 +917,21 @@ fn execute(line: &str) {
         let _ = writeln!(Output(STDERR), "[sh] too many pipeline stages");
         return;
     }
-    if !line.contains(['|', '<', '>']) {
-        if let Some(child) = execute_stage(line.trim_start(), false, true) {
+    if background.is_none() && !line.contains(['|', '<', '>']) {
+        if let Some(child) = execute_stage(line, false, true, Some(jobs)) {
             child.wait(STDOUT);
         }
         return;
     }
+    let slot = if background.is_some() {
+        let Some(slot) = jobs.0.iter().position(|job| job.len == 0) else {
+            print("[sh] background job table is full\n");
+            return;
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let saved = match SavedStdio::save() {
         Ok(saved) => saved,
         Err(error) => {
@@ -712,12 +939,19 @@ fn execute(line: &str) {
             return;
         }
     };
-    if count > 1 {
-        run_pipeline(line, &saved);
+    if count > 1 || slot.is_some() {
+        let mut job = Job::new();
+        launch_pipeline(line, &saved, slot.is_some(), &mut job);
+        drop(saved);
+        if let Some(slot) = slot {
+            jobs.add(slot, job);
+        } else {
+            job.wait();
+        }
     } else {
         let stage = Stage::parse(line).unwrap();
         let child = match stage.redirect() {
-            Ok(()) => execute_stage(stage.command, stage.input.is_some(), false),
+            Ok(()) => execute_stage(stage.command, stage.input.is_some(), false, Some(jobs)),
             Err(error) => {
                 let _ = writeln!(Output(STDERR), "[sh] {error}");
                 None
@@ -749,7 +983,7 @@ fn run_worker() {
     let Ok(command) = core::str::from_utf8(&command[..len as usize]) else {
         sys_exit(1);
     };
-    if let Some(child) = execute_stage(command, flag[0] != 0, false) {
+    if let Some(child) = execute_stage(command, flag[0] != 0, false, None) {
         let _ = sys_close(STDIN);
         let _ = sys_close(STDOUT);
         sys_exit(child.wait(STDERR));
@@ -767,11 +1001,12 @@ pub extern "C" fn _start() -> ! {
     let mut len = 0;
     let mut last_cr = false;
     let mut input = [0];
+    let mut jobs = BackgroundJobs::new();
 
     loop {
         match sys_read(STDIN, &mut input) {
             1 => {}
-            0 => sys_exit(0),
+            0 => jobs.exit(0),
             _ => {
                 print("[sh] input failed\n");
                 sys_exit(1);
@@ -788,9 +1023,10 @@ pub extern "C" fn _start() -> ! {
             b'\r' | b'\n' => {
                 print("\n");
                 if let Ok(command) = core::str::from_utf8(&line[..len]) {
-                    execute(command);
+                    execute(command, &mut jobs);
                 }
                 len = 0;
+                jobs.reap_finished();
                 print("sh> ");
             }
             0x08 | 0x7f if len > 0 => {
