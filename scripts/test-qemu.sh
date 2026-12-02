@@ -54,11 +54,11 @@ assert_line() {
 }
 
 command_output() {
-    awk -v command="$1" '
+    awk -v command="$1" -v occurrence="${2:-1}" '
         { sub(/\r$/, "") }
         capture && /^(aegis|sh)> / { exit }
         capture { print }
-        $0 == command { capture = 1 }
+        $0 == command && ++seen == occurrence { capture = 1 }
     ' "$log"
 }
 
@@ -144,6 +144,25 @@ boot_two() {
     run_command "exec sh.elf"
 
     shell_prompt=1
+    run_shell_command "ps.elf"
+    run_shell_command "sleep.elf 40"
+    run_shell_command "sleep.elf 5000 &"
+    run_shell_command "jobs"
+    background_pid=$(command_output "sh> sleep.elf 5000 &" | awk '/^\[bg\] pid=[1-9][0-9]*$/ { print substr($2, 5) }')
+    [ -n "$background_pid" ] || fail "expected a PID for the background sleep"
+    run_shell_command "ps.elf"
+    run_shell_command "kill $background_pid 9"
+    run_shell_command "wait"
+    run_shell_command "jobs"
+    run_shell_command "sleep.elf 1s | echo.elf pipeline-tail > bg.out &"
+    wait_for_log "sh> " "$shell_prompt"
+    pipeline_pid=$(command_output "sh> sleep.elf 1s | echo.elf pipeline-tail > bg.out &" | awk '/^\[bg\] pid=[1-9][0-9]*$/ { print substr($2, 5) }')
+    [ -n "$pipeline_pid" ] || fail "expected a PID for the background pipeline"
+    run_shell_command "wait $pipeline_pid"
+    run_shell_command "cat bg.out"
+    run_shell_command "rm bg.out"
+    run_shell_command "sleep.elf 0ms"
+
     for cmd in \
         "help" \
         "pid" \
@@ -285,8 +304,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.12.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.12.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.13.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.13.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
@@ -324,13 +343,51 @@ assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
 for command in "help" "echo <text>" "fsinfo" "ls" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
     "uptime" "pid" "netinfo" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
-    "pipetest" "exit [code]" "cmd1 | cmd2"; do
+    "jobs" "wait [pid]" "pipetest" "exit [code]" "cmd1 | cmd2" "cmd &"; do
     assert_shell_line "$command"
 done
 pid=$(command_output "sh> pid")
 if ! printf '%s\n' "$pid" | grep -Exq '\[sh\] pid=[1-9][0-9]*'; then
     fail "expected a positive process ID from pid"
 fi
+if ! command_output "sh> ps.elf" | awk -v shell_pid="${pid#*pid=}" '
+    NR == 1 && $0 == "PID  PPID  STATE    MEM      COMMAND" { header = 1 }
+    $1 == shell_pid && $2 == 0 && $3 ~ /^(RUN|READY|BLOCK)$/ &&
+        $4 > 0 && $4 % 4 == 0 && $5 == "KiB" && $6 == "sh.elf" { shell = 1 }
+    END { exit !(header && shell) }
+'; then
+    fail "expected the process table header and shell row from ps.elf"
+fi
+assert_command_output "sh> sleep.elf 40" ""
+background=$(command_output "sh> sleep.elf 5000 &")
+if ! printf '%s\n' "$background" | grep -Exq '\[bg\] pid=[1-9][0-9]*'; then
+    fail "expected sleep.elf to start in the background"
+fi
+background_pid=${background#*pid=}
+assert_command_output "sh> jobs" "[bg] pid=$background_pid"
+if ! command_output "sh> ps.elf" 2 | awk -v sleep_pid="$background_pid" -v shell_pid="${pid#*pid=}" '
+    $1 == sleep_pid && $2 == shell_pid && $3 ~ /^(RUN|READY|BLOCK)$/ &&
+        $4 > 0 && $4 % 4 == 0 && $5 == "KiB" && $6 == "sleep.elf" { found = 1 }
+    END { exit !found }
+'; then
+    fail "expected the background sleep to appear in ps.elf"
+fi
+completion=$(command_output "sh> kill $background_pid 9"; command_output "sh> wait")
+if [ "$(printf '%s\n' "$completion" | sed '/^$/d')" != "[done] pid=$background_pid status=-137" ]; then
+    fail "expected the killed background sleep to be reaped with status -137"
+fi
+if [ -n "$(command_output "sh> jobs" 2)" ]; then
+    fail "expected jobs to be empty after reaping the background sleep"
+fi
+pipeline=$(command_output "sh> sleep.elf 1s | echo.elf pipeline-tail > bg.out &")
+if ! printf '%s\n' "$pipeline" | grep -Exq '\[bg\] pid=[1-9][0-9]*'; then
+    fail "expected the background pipeline to start"
+fi
+pipeline_pid=${pipeline#*pid=}
+assert_command_output "sh> wait $pipeline_pid" "[done] pid=$pipeline_pid status=0"
+assert_command_output "sh> cat bg.out" "pipeline-tail"
+assert_command_output "sh> sleep.elf 0ms" "usage: sleep.elf <duration>[ms|s]
+[sh] process exited with code 1"
 if ! command_output "sh> free.elf" | awk '
     NR <= 3 {
         if ($0 !~ /^(total|used|free): [0-9]+ frames \([0-9]+ KiB\)$/ || substr($4, 2) != $2 * 4) {
@@ -365,7 +422,7 @@ fi
 assert_gateway_ping "sh> ping.elf 10.0.2.2 2"
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 12/32 files$'; then
+if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 14/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -383,7 +440,7 @@ assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
 listing=$(command_output "sh> ls.elf")
-for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf; do
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf ps.elf sleep.elf; do
     if ! printf '%s\n' "$listing" | awk -v name="$file" '
         $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
         END { exit !found }
@@ -436,4 +493,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, and EL0 fault reclamation"
+echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
