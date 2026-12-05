@@ -42,6 +42,8 @@ const SYS_RMDIR: u64 = 225;
 const SYS_RENAME: u64 = 226;
 const SYS_CHDIR: u64 = 227;
 const SYS_GETCWD: u64 = 228;
+const SYS_VMSTAT: u64 = 229;
+const SYS_BALLOON: u64 = 230;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -408,6 +410,17 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
             unsafe { (x0 as *mut crate::user::NetInfo).write_unaligned(info) };
             result
         }
+        SYS_VMSTAT => {
+            if !user_ptr_writable(x0, size_of::<crate::user::VmStat>()) {
+                return EFAULT;
+            }
+            let mut stats = crate::user::VmStat::default();
+            let result = crate::user::sys_vmstat(&mut stats);
+            // SAFETY: The whole record fits in the caller's validated writable pages.
+            unsafe { (x0 as *mut crate::user::VmStat).write_unaligned(stats) };
+            result
+        }
+        SYS_BALLOON => crate::user::sys_balloon(frame.regs[0], x1),
         SYS_PING => crate::user::sys_ping(x0 as u32, x1 as u16, x2 as u64),
         SYS_UDP_SENDTO => {
             let len = (frame.regs[4] as usize).min(crate::net::MAX_UDP_PAYLOAD);
