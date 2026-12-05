@@ -3,10 +3,13 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::Ordering;
 
 use crate::fs;
+use crate::{balloon, blk, console_dev, rng};
 use crate::{kprint, kprintln};
 use crate::{net, net_dev};
 
 const LINE_BUF_LEN: usize = 128;
+const KIB_PER_PAGE: usize = crate::platform::PAGE_SIZE / 1024;
+const VIRTIO_RNG_DEVICE_ID: u32 = 4;
 
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
@@ -61,6 +64,62 @@ fn canonical_path<'a>(path: &str, out: &'a mut [u8; 48]) -> Result<&'a str, &'st
     Ok(core::str::from_utf8(&out[..len]).unwrap())
 }
 
+fn device_status(available: bool) -> &'static str {
+    if available { "active" } else { "unavailable" }
+}
+
+fn print_balloon_stats() {
+    let (available, inflated, target) = balloon::stats();
+    kprintln!("virtio-balloon: {}", device_status(available));
+    if available {
+        kprintln!("  inflated: {} pages", inflated);
+        kprintln!("  target: {} pages", target);
+        kprintln!("  reclaimed: {} KiB", inflated * KIB_PER_PAGE);
+    }
+}
+
+fn print_vmstat() {
+    let disk = blk::info();
+    kprintln!("virtio-blk: {}", device_status(disk.is_some()));
+    if let Some((_, _, sectors)) = disk {
+        kprintln!(
+            "  capacity: {} sectors ({} B each)",
+            sectors,
+            blk::SECTOR_SIZE
+        );
+    }
+    let rng_up = rng::is_available();
+    kprintln!("virtio-rng: {}", device_status(rng_up));
+    if rng_up && let Some((slot, base)) = crate::virtio::find_device(VIRTIO_RNG_DEVICE_ID) {
+        kprintln!("  slot: {}, MMIO: {:#010x}", slot, base);
+    }
+
+    let network_up = net_dev::is_available();
+    kprintln!("virtio-net: {}", device_status(network_up));
+    if network_up {
+        let [a, b, c, d, e, f] = net_dev::mac_addr();
+        kprintln!(
+            "  MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            a,
+            b,
+            c,
+            d,
+            e,
+            f
+        );
+        kprintln!("  IPv4: {}", Ipv4Addr::from(net::GUEST_IP));
+    }
+
+    let (console_up, tx_bytes, tx_batches, rx_bytes) = console_dev::stats();
+    kprintln!("virtio-console: {}", device_status(console_up));
+    if console_up {
+        kprintln!("  TX bytes: {}", tx_bytes);
+        kprintln!("  TX batches: {}", tx_batches);
+        kprintln!("  RX bytes: {}", rx_bytes);
+    }
+    print_balloon_stats();
+}
+
 fn execute(line: &str) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -85,6 +144,8 @@ fn execute(line: &str) {
             kprintln!("  meminfo         Show 4 KiB physical frame and kernel heap stats");
             kprintln!("  ps              List active kernel threads");
             kprintln!("  blkinfo         Show virtio-blk device slot, MMIO base, and capacity");
+            kprintln!("  balloon [status|inflate <pages>|deflate <pages>]  Manage reclaimed pages");
+            kprintln!("  vmstat          Show paravirtualized device status and metrics");
             kprintln!("  netinfo         Show VirtIO-Net status, MAC, IPv4, and gateway");
             kprintln!("  ping [ip] [N]   Send N ICMP echo requests (1..=8, default 3)");
             kprintln!("  rand [N]        Print N random 64-bit words (1..=16, default 4)");
@@ -215,6 +276,37 @@ fn execute(line: &str) {
                 kprintln!("blkinfo: no virtio-blk device attached");
             }
         },
+        "balloon" => match (arg, extra.map(str::parse::<usize>), parts.next()) {
+            (None | Some("status"), None, None) => print_balloon_stats(),
+            (Some(action @ ("inflate" | "deflate")), Some(Ok(pages)), None) => {
+                let pages = pages.clamp(1, 256);
+                let (operation, result) = if action == "inflate" {
+                    ("inflated", balloon::inflate(pages))
+                } else {
+                    ("deflated", balloon::deflate(pages))
+                };
+                match result {
+                    Ok(count) => {
+                        kprintln!(
+                            "{} {} pages ({} KiB)",
+                            operation,
+                            count,
+                            count * KIB_PER_PAGE
+                        );
+                        print_balloon_stats();
+                    }
+                    Err(error) => kprintln!("{}", error),
+                }
+            }
+            _ => kprintln!("usage: balloon [status|inflate <pages>|deflate <pages>]"),
+        },
+        "vmstat" => {
+            if arg.is_none() {
+                print_vmstat();
+            } else {
+                kprintln!("usage: vmstat");
+            }
+        }
         "netinfo" => {
             if arg.is_some() {
                 kprintln!("usage: netinfo");
