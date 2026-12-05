@@ -1,10 +1,11 @@
-# Aegis v0.14.0
+# Aegis v0.15.0
 
 ## Overview & Design Constraints
 
 Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on QEMU's `virt` machine. It runs across 4 Cortex-A72 SMP cores at `EL1`, exposes an interactive shell over the PL011 serial console, and executes concurrent, isolated `EL0` ELF64 user programs with per-process 4 KiB virtual address spaces.
 
-- **v0.14.0** adds hierarchical directories to AegisFS. Paths normalize `.` and `..`, and EL0 processes start at `/` or inherit their parent's working directory on spawn. Use `mkdir.elf`, `rmdir.elf`, `mv.elf`, `ls.elf [path]`, and the `sh.elf` built-ins `cd` and `pwd`.
+- **v0.15.0** adds SMP-safe VirtIO-Balloon and batched DMA VirtIO-Console. Use `balloon` and `vmstat` at `aegis>` to manage balloon pages and inspect the five paravirtualized devices. At `sh>`, `vmstat.elf` reads the same device availability and console and balloon counters through `SYS_VMSTAT` (229). Its `--balloon-test` option exercises `SYS_BALLOON` (230) with four 4 KiB pages.
+- AegisFS supports hierarchical directories. Paths normalize `.` and `..`, and EL0 processes start at `/` or inherit their parent's working directory on spawn. Use `mkdir.elf`, `rmdir.elf`, `mv.elf`, `ls.elf [path]`, and the `sh.elf` built-ins `cd` and `pwd`.
 - EL0 programs use `SYS_CLOCK_GETTIME` (222) and `SYS_NANOSLEEP` (221) for nanosecond monotonic uptime and interruptible deadline sleeps. The scheduler uses 32 KiB kernel stacks. `sleep.elf` accepts positive durations in milliseconds or seconds.
 - `SYS_PROCINFO` (223) exposes active EL0 processes to `ps.elf`. In `sh.elf`, a trailing `&` starts a command or pipeline in the background. Use `jobs` to list active jobs and `wait [pid]` to wait for one or all jobs.
 - Aegis builds with stable Rust and enables FP/SIMD on every core. Thread context switches and exception trap frames preserve all 32 NEON registers (`q0`–`q31`) along with `FPCR` and `FPSR`.
@@ -15,7 +16,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 - The EL0 shell runs standalone `echo.elf`, `cat.elf`, `ls.elf`, and `wc.elf` with pipelines and file redirection. Children inherit descriptors through table cloning with reference-counted pipe endpoints. `SYS_DUP2` (208) redirects descriptors, and `SYS_GETRANDOM` (209) provides SMP-safe VirtIO-RNG entropy to commands such as `rand`.
 - AegisFS (`AEGISFS1`) persists files on a writable 256 KiB VirtIO block image. The block driver serializes `VIRTIO_BLK_T_OUT` requests across cores. AegisFS stores file data in contiguous extents, grows them in eight-sector increments, and writes directory updates back to the disk.
 - The kernel links at `0xFFFF_FF80_4008_0000` in `TTBR1_EL1` and maps RAM and MMIO linearly with `PHYS_OFFSET = 0xFFFF_FF80_0000_0000`. Per-process `TTBR0_EL1` tables carry only lower-half `EL0` mappings with 16-bit ASIDs, saving the L2 frame previously needed for the kernel RAM identity map. Syscall buffer validation bounds-checks the start and end before probing each page with `AT S1E0R` or `AT S1E0W`.
-- The kernel uses `phys_to_virt` to access PL011, GICv2, and VirtIO MMIO registers and dereference PMM frames. VirtIO-Blk, VirtIO-RNG, and VirtIO-Net queue and buffer DMA addresses and the PSCI `CPU_ON` entry point use physical addresses produced by `virt_to_phys`.
+- The kernel uses `phys_to_virt` to access PL011, GICv2, and VirtIO MMIO registers and dereference PMM frames. All VirtIO queue and buffer DMA addresses and the PSCI `CPU_ON` entry point use physical addresses produced by `virt_to_phys`.
 - Per-process file descriptors support console I/O, AegisFS reads and writes, and SMP-safe bounded IPC pipes. `EL0` programs can create, truncate, and append files with `O_CREAT`, `O_TRUNC`, and `O_APPEND`, and remove files with `SYS_UNLINK`. Both `aegis>` and the `EL0` shell `sh.elf` provide `fsinfo`, `touch`, `write`, `append`, and `rm`.
 - Core subsystems include 4-core SMP bring-up via PSCI `CPU_ON` over `hvc #0`, `TPIDR_EL1`-backed `CpuLocal` per-core state, banked GICv2 CPU interfaces with per-core 100 Hz physical timers, 4-core preemptive round-robin scheduling with per-task `TTBR0_EL1` switching, `IrqSpinLock` and `WaitQueue` synchronization, SMP-serialized PL011 serial I/O, and a VirtIO MMIO v2 block driver.
 - Kernel source is entirely freestanding Rust (`no_std`, `no_main`) and AArch64 assembly. It uses Rust's `core` and `alloc` libraries and has zero external crate dependencies.
@@ -26,7 +27,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | File | Responsibility |
 | --- | --- |
 | [`src/boot.S`](src/boot.S) | Brings the bootstrap processor (BSP) to EL1, clears `.bss`, and provides `secondary_entry` for PSCI-started application processors (APs). Both paths enable FP/SIMD through `CPACR_EL1.FPEN`, enable the MMU, move their stacks and `VBAR_EL1` into the higher half, and branch to higher-half Rust entry points. |
-| [`src/main.rs`](src/main.rs) | Initializes kernel subsystems on Core 0, brings up secondary cores, initializes the 4 KiB PMM and verifies the 3-level page table lifecycle, runs `secondary_main` on cores 1–3, probes VirtIO-Blk, VirtIO-RNG, and VirtIO-Net, mounts AegisFS, checks heap and exception handling at boot, and starts the shell and demo workers. |
+| [`src/main.rs`](src/main.rs) | Initializes kernel subsystems on Core 0, brings up secondary cores, initializes the 4 KiB PMM and verifies the 3-level page table lifecycle, runs `secondary_main` on cores 1–3, mounts AegisFS, checks heap and exception handling at boot, and starts the shell and demo workers. Probes VirtIO-Blk, VirtIO-RNG, VirtIO-Net, VirtIO-Balloon, and VirtIO-Console. Sends the boot banner as a VirtIO-Console DMA batch when available. |
 | [`src/platform.rs`](src/platform.rs) | Defines physical RAM and MMIO addresses, `PAGE_SIZE`, `PHYS_OFFSET`, and the `phys_to_virt` and `virt_to_phys` direct-map conversions. |
 | [`src/pmm.rs`](src/pmm.rs) | Tracks 4 KiB physical frames in a locked bitmap from the physical address of `__heap_end` to `0x4800_0000`. Returns physical frame addresses and zeroes frames through their higher-half aliases. |
 | [`src/smp.rs`](src/smp.rs) | Brings up secondary cores via PSCI `CPU_ON` (`hvc #0`), manages `TPIDR_EL1`-backed `CpuLocal` per-core state and counters, and tracks online CPUs. |
@@ -34,7 +35,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/allocator.rs`](src/allocator.rs) | Implements the global heap allocator with an address-ordered free list, block coalescing, and allocation statistics. |
 | [`src/sync.rs`](src/sync.rs) | Provides IRQ-safe `IrqSpinLock` synchronization and interrupt save/restore helpers. |
 | [`src/exceptions.S`](src/exceptions.S) | Defines EL1 and EL0 exception vectors, saves and restores trap frames including `q0`–`q31`, `FPCR`, and `FPSR`, and enters EL0 with `argc` in `x0` and `argv` in `x1`. |
-| [`src/exceptions.rs`](src/exceptions.rs) | Defines the EL1 and EL0 trap frame layouts, including NEON and FP state. Dispatches timer and UART interrupts and EL0 syscalls, including directory creation, removal, rename, and working-directory access. Validates user buffers with `AT S1E0R` and `AT S1E0W`, delivers pending signals at EL0 exception return, and routes EL0 instruction and data aborts to process teardown. |
+| [`src/exceptions.rs`](src/exceptions.rs) | Defines the EL1 and EL0 trap frame layouts, including NEON and FP state. Dispatches timer and UART interrupts and EL0 syscalls, including directory operations, `SYS_VMSTAT`, and `SYS_BALLOON`. Validates user buffers with `AT S1E0R` and `AT S1E0W`, delivers pending signals at EL0 exception return, and routes EL0 instruction and data aborts to process teardown. |
 | [`src/gic.rs`](src/gic.rs) | Configures the GICv2 distributor (routing UART0 SPI to Core 0), initializes banked per-core CPU interfaces and timer PPIs, and acknowledges and completes interrupts. |
 | [`src/timer.rs`](src/timer.rs) | Programs each core's EL1 physical timer for 100 Hz ticks, updates per-core tick and idle counters, and tracks global millisecond uptime on Core 0. Computes nanosecond monotonic uptime from the architectural counter and its frequency. |
 | [`src/scheduler.rs`](src/scheduler.rs) | Manages kernel and `EL0` threads across all 4 SMP cores with 32 KiB kernel stacks for spawned threads, per-core idle threads, per-task `TTBR0_EL1` switching, `spawn_with_ttbr0`, `join`, `WaitQueue` blocking, and IRQ-safe preemptive round-robin scheduling. Checks millisecond and nanosecond deadlines on timer ticks, supports interruptible wakeups, and exposes task state queries. Defines the thread context layout, including NEON and FP state. |
@@ -44,12 +45,14 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`src/blk.rs`](src/blk.rs) | Reads and writes 512-byte sectors through VirtIO MMIO v2. Serializes `VIRTIO_BLK_T_IN` and `VIRTIO_BLK_T_OUT` requests across cores, accesses registers through the direct map, and submits physical DMA addresses. |
 | [`src/rng.rs`](src/rng.rs) | Detects VirtIO-RNG over MMIO v2 and serializes device-writable entropy requests across cores through a receive split virtqueue. |
 | [`src/net_dev.rs`](src/net_dev.rs) | Drives VirtIO-Net over MMIO v2 with SMP-safe split RX and TX virtqueues and preallocated DMA buffers. |
+| [`src/balloon.rs`](src/balloon.rs) | Batches 4 KiB page frame numbers into two split virtqueues and tracks up to 1,024 reserved PMM frames (4 MiB) under an IRQ-safe lock. Returns pages to PMM after the device acknowledges deflation and reports the host target and current balloon size. |
+| [`src/console_dev.rs`](src/console_dev.rs) | Drives VirtIO-Console port 0 with eight preposted 512-byte RX buffers and one DMA descriptor per TX batch. Tracks TX bytes, TX batches, and RX bytes under an IRQ-safe lock. |
 | [`src/net.rs`](src/net.rs) | Implements zero-allocation Ethernet, ARP resolution and caching, IPv4, ICMP echo, and UDP send and receive with a bounded datagram queue. |
 | [`src/fs.rs`](src/fs.rs) | Mounts AegisFS (`AEGISFS1`), normalizes paths, and manages hierarchical directory entries and contiguous file extents. `entry_in_dir` enumerates immediate children with their types. Moving a directory updates its descendants' stored paths. Existing flat root files retain their on-disk format. |
 | [`src/fd.rs`](src/fd.rs) | Manages console, AegisFS, and pipe descriptors. Implements `dup2` and table cloning, copying each file's access flags and current byte offset. |
 | [`src/pipe.rs`](src/pipe.rs) | Implements SMP-safe IPC with bounded 1024-byte ring buffers, blocking reads and writes, and reference-counted endpoint cloning. Readers see EOF after the last writer closes. Writers receive `EPIPE` after the last reader closes. |
-| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X` ELF mappings, and an unmapped stack guard. Builds the initial argument stack, inherits descriptors and the working directory on spawn, tracks dynamic mappings and their permissions, and reclaims them during teardown. Resolves filesystem paths against the caller's working directory. Reports EL0 instruction and data aborts to the parent as exit status `-139`. Implements monotonic clock and sleep syscalls and enumerates active processes with PID, parent PID, state, page count, and executable name. Handles system telemetry, network configuration, ICMP echo, and UDP syscalls. |
-| [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for entropy, AegisFS file and directory operations, system telemetry, and foreground and background ELF execution. Provides `mkdir`, `rmdir`, `mv`, `ls [path]`, `netinfo`, and `ping`. |
+| [`src/user.rs`](src/user.rs) | Loads and reaps `EL0` ELF64 processes with user-only page tables, 16-bit ASIDs, `W^X` ELF mappings, and an unmapped stack guard. Builds the initial argument stack, inherits descriptors and the working directory on spawn, tracks dynamic mappings and their permissions, and reclaims them during teardown. Resolves filesystem paths against the caller's working directory. Reports EL0 instruction and data aborts to the parent as exit status `-139`. Implements monotonic clock and sleep syscalls and enumerates active processes with PID, parent PID, state, page count, and executable name. Handles system telemetry, network configuration, ICMP echo, and UDP syscalls. Implements `SYS_VMSTAT` for VirtIO telemetry and `SYS_BALLOON` for balloon control. |
+| [`src/shell.rs`](src/shell.rs) | Consumes buffered UART input and dispatches kernel shell commands for entropy, AegisFS file and directory operations, system telemetry, and foreground and background ELF execution. Provides `mkdir`, `rmdir`, `mv`, `ls [path]`, `netinfo`, and `ping`, plus `balloon` for page reclamation and `vmstat` for VirtIO status and metrics. |
 | [`user/hello.rs`](user/hello.rs) | Freestanding `EL0` userspace demo program linked at `0x0040_0000` exercising `SYS_WRITE`, `SYS_SLEEP_MS`, `SYS_SCHED_YIELD`, and `SYS_EXIT`. |
 | [`user/sh.rs`](user/sh.rs) | Interactive `EL0` shell linked as `sh.elf`. Provides `cd` and `pwd`, forwards arguments, connects pipeline stages through inherited descriptors, redirects I/O, and tracks up to eight background jobs. Checks for completed jobs before each prompt and provides `jobs` and `wait` to manage them. |
 | [`user/wc.rs`](user/wc.rs) | Freestanding `wc.elf` filter that prints newline, whitespace-delimited word, and byte counts for standard input. |
@@ -60,6 +63,7 @@ Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on 
 | [`user/rmdir.rs`](user/rmdir.rs) | Freestanding `rmdir.elf` utility that removes empty directories with `SYS_RMDIR`. |
 | [`user/mv.rs`](user/mv.rs) | Freestanding `mv.elf` utility that moves or renames a file or directory with `SYS_RENAME`. |
 | [`user/free.rs`](user/free.rs) | Freestanding `free.elf` utility that prints total, used, and free PMM frames and KiB, online CPUs, and uptime in milliseconds using `SYS_SYSINFO`. |
+| [`user/vmstat.rs`](user/vmstat.rs) | Freestanding `vmstat.elf` utility that prints device availability and console and balloon counters using `SYS_VMSTAT`. With `--balloon-test`, inflates and deflates four pages through `SYS_BALLOON` and prints `[vmstat] balloon-ok` on success. |
 | [`user/memtest.rs`](user/memtest.rs) | Freestanding `memtest.elf` utility that checks mapping, unmapping, and read-only and read-write permission changes. Spawns a child that writes to a read-only page, checks that `SYS_WAITPID` returns `-139`, and leaves a two-page mapping for process teardown. |
 | [`user/ping.rs`](user/ping.rs) | Freestanding `ping.elf` utility that uses `SYS_PING` to print ICMP echo reply times and packet loss. |
 | [`user/ps.rs`](user/ps.rs) | Freestanding `ps.elf` utility that lists active EL0 processes using `SYS_PROCINFO` and reports memory in KiB. |
@@ -131,6 +135,10 @@ At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `
 | `226` | `SYS_RENAME` | `x0=old_ptr`, `x1=old_len`, `x2=new_ptr`, `x3=new_len` | Moves or renames a file or directory to an unused path. Returns `0` or negative errno. |
 | `227` | `SYS_CHDIR` | `x0=path_ptr`, `x1=path_len` | Sets the caller's working directory. Returns `0`, `-2` (`ENOENT`) for a missing target, `-20` (`ENOTDIR`) for a file, or another negative errno. |
 | `228` | `SYS_GETCWD` | `x0=buf_ptr`, `x1=cap` | Writes the working directory as an absolute path without a trailing NUL. Returns the byte count or `-34` (`ERANGE`) if the buffer is too small. |
+| `229` | `SYS_VMSTAT` | `x0=out_ptr` | Writes a 48-byte C-layout `VmStat` record to a validated writable buffer. Returns `0` or `-14` (`EFAULT`). |
+| `230` | `SYS_BALLOON` | `x0=op`, `x1=pages` | Operation `0` returns the current balloon size in pages. Operations `1` (inflate) and `2` (deflate) accept 1–256 pages and return the count changed. Returns `-19` (`ENODEV`) when the device is unavailable, `-22` (`EINVAL`) for an invalid operation or count or a failed deflation, or `-12` (`ENOMEM`) for a failed inflation. |
+
+`VmStat` contains five `u8` availability flags in block, RNG, network, console, and balloon order, followed by three padding bytes. It then holds four `u64` values for console TX bytes, TX batches, RX bytes, and inflated pages, followed by the host target in pages as a `u32` and four padding bytes.
 
 AegisFS resolves absolute paths from `/` and relative paths from the caller's working directory. Normalization removes repeated separators and `.` components, resolves `..` up to the root, and allows up to 47 bytes in the resulting root-relative path. The kernel shell resolves paths from `/`.
 
@@ -150,7 +158,7 @@ brew install qemu
 cargo run
 ```
 
-`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, `memtest.elf`, `ping.elf`, `ps.elf`, `sleep.elf`, `mkdir.elf`, `rmdir.elf`, and `mv.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with 4 Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, VirtIO-RNG, and VirtIO-Net with user-mode networking. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
+`cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, `memtest.elf`, `ping.elf`, `ps.elf`, `sleep.elf`, `mkdir.elf`, `rmdir.elf`, `mv.elf`, and `vmstat.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with four Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, VirtIO-RNG, VirtIO-Net with user-mode networking, VirtIO-Balloon, and VirtIO-Console. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
 
 Build an optimized image with `cargo build --release`. The ELF binary is written to `target/aarch64-unknown-none/release/aegis`.
 
@@ -162,10 +170,16 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M \
   -drive file=disk.img,if=none,format=raw,cache=writethrough,id=hd0 \
   -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
   -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+  -device virtio-balloon-device \
+  -device virtio-serial-device,id=aegis_serial,max_ports=1 \
+  -chardev null,id=aegis_console \
+  -device virtconsole,bus=aegis_serial.0,chardev=aegis_console \
   -kernel target/aarch64-unknown-none/release/aegis
 ```
 
-The QEMU regression suite builds both profiles and checks v0.14.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. The directory tests use `mkdir.elf`, `cd`, `pwd`, `mv.elf`, path-aware `ls.elf`, and `rmdir.elf`, with relative file I/O inside a subdirectory. The suite checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also verifies `pid`, `free.elf`, `memtest.elf` fault recovery, `ps.elf`, and foreground and background `sleep.elf` runs. After exercising `jobs`, `kill`, and `wait`, it exits the user shell and checks that `meminfo` reports zero used PMM frames before halt.
+The QEMU regression suite builds both profiles and checks v0.15.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. The directory tests use `mkdir.elf`, `cd`, `pwd`, `mv.elf`, path-aware `ls.elf`, and `rmdir.elf`, with relative file I/O inside a subdirectory. The suite checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also verifies `pid`, `free.elf`, `memtest.elf` fault recovery, `ps.elf`, and foreground and background `sleep.elf` runs.
+
+The suite checks the VirtIO-Console boot banner and TX counters, runs an eight-page balloon cycle from `aegis>`, and exercises `vmstat.elf` and its four-page `--balloon-test` from `sh>`. After the EL0 shell exits, it checks that `meminfo` reports zero used PMM frames before halt. On Apple Silicon macOS with 16 KiB host pages, the suite allows QEMU's specific balloon backing-page notice and treats other QEMU and kernel warnings as failures.
 
 ```sh
 ./scripts/test-qemu.sh
@@ -183,6 +197,8 @@ The QEMU regression suite builds both profiles and checks v0.14.0 `info` output,
 | `meminfo` | Shows 4 KiB PMM frame pool bounds, total/used/free frames, and kernel heap statistics. |
 | `ps` | Lists kernel thread IDs, states, assigned `CPU` (`-` when not running), and names. |
 | `blkinfo` | Shows the attached `virtio-blk` slot, MMIO base address, sector count, and capacity. |
+| `vmstat` | Shows availability and metrics for VirtIO-Blk, VirtIO-RNG, VirtIO-Net, VirtIO-Console, and VirtIO-Balloon at `aegis>`. |
+| `balloon [status\|inflate <pages>\|deflate <pages>]` | Reports inflated and host target page counts and reclaimed KiB at `aegis>`. Defaults to `status` and clamps inflate and deflate requests to 1–256 pages. |
 | `netinfo` | Shows VirtIO-Net status, MAC address, guest IPv4 prefix, and gateway. Also available at `sh>`. |
 | `ping [ip] [N]` | Sends ICMP echo requests from `aegis>`. Defaults to `10.0.2.2` and 3 requests, with `N` clamped to 1–8. |
 | `rand [N]` | Prints 64-bit entropy words in hexadecimal. Defaults to 4 and clamps `N` to 1–16. Also available at `sh>`. |
@@ -206,6 +222,7 @@ The QEMU regression suite builds both profiles and checks v0.14.0 `info` output,
 | `jobs` | Lists active background jobs by PID from `sh>`. |
 | `wait [pid]` | Waits for the specified background job or for every tracked job and reports each exit status. |
 | `free.elf` | Prints physical memory usage, online CPU count, and uptime from `sh>`. |
+| `vmstat.elf [--balloon-test]` | Shows VirtIO status and console and balloon counters from `sh>`. The optional test starts with an empty balloon, inflates and deflates four pages, and verifies that the balloon is empty again. |
 | `memtest.elf` | Verifies dynamic mapping, unmapping, permission changes, and recovery from a child data abort with status `-139`. Prints `[memtest] ok` on success. |
 | `ping.elf [ip] [N]` | Sends ICMP echo requests from `sh>` with the same defaults as the kernel `ping` command. Exits successfully if any reply arrives. |
 | `kill <pid> [sig]` | Signals an active EL0 process from `sh>`. The default signal is `9` (SIGKILL). Use `2` for SIGINT. |
