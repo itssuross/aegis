@@ -7,7 +7,9 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 mod allocator;
+pub mod balloon;
 pub mod blk;
+pub mod console_dev;
 mod exceptions;
 pub mod fd;
 pub mod fs;
@@ -69,6 +71,8 @@ unsafe extern "C" {
 
 pub static DEMO_WORKERS_DONE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+const BOOT_BANNER: &str = "Aegis Kernel v0.14.0 booted on AArch64 (EL1)\n";
+
 fn current_el() -> u64 {
     let el: u64;
     // SAFETY: `CurrentEL` is readable at EL1.
@@ -127,7 +131,7 @@ pub extern "C" fn kmain() -> ! {
     assert_eq!(el, 1, "expected kernel to run at EL1");
     smp::init_cpu_local(0);
 
-    kprintln!("Aegis Kernel v0.14.0 booted on AArch64 (EL{})", el);
+    kprint!("{}", BOOT_BANNER);
 
     exceptions::init();
     mmu::init();
@@ -255,6 +259,23 @@ pub extern "C" fn kmain() -> ! {
         }
         Err("net: device unavailable") => kprintln!("[net] no virtio-net device"),
         Err(error) => kprintln!("[net] initialization failed: {}", error),
+    }
+
+    match balloon::init() {
+        Ok(()) => kprintln!("[virtio] balloon initialized"),
+        Err("balloon: device unavailable") => {}
+        Err(error) => kprintln!("[virtio] balloon initialization failed: {}", error),
+    }
+
+    match console_dev::init() {
+        Ok(()) => {
+            kprintln!("[virtio] console initialized");
+            if console_dev::write_bytes(BOOT_BANNER.as_bytes()) != BOOT_BANNER.len() {
+                kprintln!("[virtio] console boot banner was only partially queued");
+            }
+        }
+        Err("console: device unavailable") => {}
+        Err(error) => kprintln!("[virtio] console initialization failed: {}", error),
     }
 
     scheduler::spawn("worker-alpha", worker_alpha);
