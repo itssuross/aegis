@@ -216,6 +216,27 @@ boot_two() {
         run_shell_command "$cmd"
     done
 
+    for cmd in \
+        "mkdir.elf work" \
+        "cd work" \
+        "pwd" \
+        "echo.elf nested-ok > note.txt" \
+        "mv.elf note.txt moved.txt" \
+        "ls.elf" \
+        "cat.elf moved.txt" \
+        "touch empty.txt" \
+        "ls.elf ." \
+        "ls.elf .." \
+        "rm empty.txt" \
+        "rm moved.txt" \
+        "cd /" \
+        "pwd" \
+        "rmdir.elf work" \
+        "ls.elf work"
+    do
+        run_shell_command "$cmd"
+    done
+
     run_shell_command "run cat.elf"
     wait_for_log "sh> run cat.elf"
     printf '%s\n' "foreground-cat-ready"
@@ -304,8 +325,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.13.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.13.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.14.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.14.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
@@ -340,7 +361,7 @@ assert_shell_line() {
 }
 
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
-for command in "help" "echo <text>" "fsinfo" "ls" "cat <file>" "touch <file>" \
+for command in "help" "echo <text>" "fsinfo" "ls" "cd [path]" "pwd" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
     "uptime" "pid" "netinfo" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
     "jobs" "wait [pid]" "pipetest" "exit [code]" "cmd1 | cmd2" "cmd &"; do
@@ -422,7 +443,7 @@ fi
 assert_gateway_ping "sh> ping.elf 10.0.2.2 2"
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 14/32 files$'; then
+if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 17/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -440,7 +461,7 @@ assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
 listing=$(command_output "sh> ls.elf")
-for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf ps.elf sleep.elf; do
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf ps.elf sleep.elf mkdir.elf rmdir.elf mv.elf; do
     if ! printf '%s\n' "$listing" | awk -v name="$file" '
         $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
         END { exit !found }
@@ -474,6 +495,28 @@ assert_command_output "sh> cat pipe_redir.txt" "first
 second"
 assert_command_output "sh> rm pipe_redir.txt" ""
 assert_command_output "sh> cat stream.txt | cat | wc.elf" "64 64 1216"
+assert_command_output "sh> mkdir.elf work" ""
+assert_command_output "sh> cd work" ""
+assert_command_output "sh> pwd" "/work"
+assert_command_output "sh> echo.elf nested-ok > note.txt" ""
+assert_command_output "sh> mv.elf note.txt moved.txt" ""
+if [ "$(command_output "sh> ls.elf" 2)" != "moved.txt  (10 bytes)" ]; then
+    fail "expected only moved.txt in the working directory"
+fi
+assert_command_output "sh> cat.elf moved.txt" "nested-ok"
+assert_command_output "sh> ls.elf ." "moved.txt  (10 bytes)
+empty.txt  (0 bytes)"
+if ! command_output "sh> ls.elf .." | grep -Fxq 'work/  <DIR>'; then
+    fail "expected ls.elf .. to list work as a directory"
+fi
+assert_command_output "sh> rm moved.txt" ""
+assert_command_output "sh> cd /" ""
+if [ "$(command_output "sh> pwd" 2)" != / ]; then
+    fail "expected the root working directory after cd /"
+fi
+assert_command_output "sh> rmdir.elf work" ""
+assert_command_output "sh> ls.elf work" "ls: cannot open directory work (-2)
+[sh] process exited with code 1"
 
 post_shell_meminfo=$(awk '
     { sub(/\r$/, "") }
@@ -493,4 +536,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence and readdir, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
+echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence, directories and cwd, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
