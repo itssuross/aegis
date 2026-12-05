@@ -56,6 +56,11 @@ fn psci_call(function_id: u64) -> ! {
     }
 }
 
+fn canonical_path<'a>(path: &str, out: &'a mut [u8; 48]) -> Result<&'a str, &'static str> {
+    let len = fs::normalize_path("/", path, out)?;
+    Ok(core::str::from_utf8(&out[..len]).unwrap())
+}
+
 fn execute(line: &str) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -71,7 +76,9 @@ fn execute(line: &str) {
         "help" => {
             kprintln!("Available commands:");
             kprintln!("  help            Show this command list");
-            kprintln!("  info            Show kernel version, EL, CPU ID, MMU, VMA, and timer freq");
+            kprintln!(
+                "  info            Show kernel version, EL, CPU ID, MMU, VMA, and timer freq"
+            );
             kprintln!("  cpuinfo         Show per-core timer and scheduler counters");
             kprintln!("  uptime          Show uptime in seconds");
             kprintln!("  mem             Show heap bounds and allocated/free bytes");
@@ -82,12 +89,15 @@ fn execute(line: &str) {
             kprintln!("  ping [ip] [N]   Send N ICMP echo requests (1..=8, default 3)");
             kprintln!("  rand [N]        Print N random 64-bit words (1..=16, default 4)");
             kprintln!("  fsinfo          Show AegisFS sector and file counts");
-            kprintln!("  ls              List files");
+            kprintln!("  ls [path]       List directory contents");
             kprintln!("  cat <file>      Show file contents");
             kprintln!("  touch <file>    Create an empty file if missing");
             kprintln!("  write <file> <text>  Create or replace a file");
             kprintln!("  append <file> <text> Add text to a file");
             kprintln!("  rm <file>       Remove a file");
+            kprintln!("  mkdir <path>    Create a directory");
+            kprintln!("  rmdir <path>    Remove an empty directory");
+            kprintln!("  mv <old> <new>  Move or rename a file or directory");
             kprintln!("  exec <file> [&] Load and run an EL0 ELF64 binary (& for background)");
             kprintln!("  exec-stress [N] Run N concurrent EL0 hello.elf processes (1..=8)");
             kprintln!("  trace <on|off>  Toggle live timer and scheduler trace logging");
@@ -303,24 +313,72 @@ fn execute(line: &str) {
             );
         }
         "ls" => {
+            if extra.is_some() {
+                kprintln!("usage: ls [path]");
+                return;
+            }
             if fs::stats().total_sectors == 0 {
                 kprintln!("ls: AegisFS not mounted");
                 return;
             }
-            fs::list(|name, size| kprintln!("FILE {:>8} {}", size, name));
+            let mut path = [0; 48];
+            let dir = match canonical_path(arg.unwrap_or("/"), &mut path) {
+                Ok(dir) if fs::is_dir(dir) => dir,
+                Ok(_) => {
+                    kprintln!("ls: directory not found");
+                    return;
+                }
+                Err(error) => {
+                    kprintln!("ls: {}", error);
+                    return;
+                }
+            };
+            let mut name = [0; 48];
+            for index in 0.. {
+                let Some((len, size, is_dir)) = fs::entry_in_dir(dir, index, &mut name) else {
+                    break;
+                };
+                let name = core::str::from_utf8(&name[..len]).unwrap();
+                if is_dir {
+                    kprintln!("<DIR>          {}", name);
+                } else {
+                    kprintln!("FILE {:>8} {}", size, name);
+                }
+            }
         }
-        "touch" | "rm" => {
+        "touch" | "rm" | "mkdir" | "rmdir" => {
             let (Some(name), None) = (arg, extra) else {
-                kprintln!("usage: {} <file>", cmd);
+                let operand = if matches!(cmd, "mkdir" | "rmdir") {
+                    "path"
+                } else {
+                    "file"
+                };
+                kprintln!("usage: {} <{}>", cmd, operand);
                 return;
             };
-            let result = if cmd == "touch" {
-                fs::append_file(name, &[])
-            } else {
-                fs::remove_file(name)
-            };
+            let mut out = [0; 48];
+            let result = canonical_path(name, &mut out).and_then(|path| match cmd {
+                "touch" => fs::append_file(path, &[]),
+                "rm" => fs::remove_file(path),
+                "mkdir" => fs::mkdir(path),
+                _ => fs::rmdir(path),
+            });
             if let Err(error) = result {
                 kprintln!("{}: {}", cmd, error);
+            }
+        }
+        "mv" => {
+            let (Some(old), Some(new), None) = (arg, extra, parts.next()) else {
+                kprintln!("usage: mv <old> <new>");
+                return;
+            };
+            let mut old_path = [0; 48];
+            let mut new_path = [0; 48];
+            let result = canonical_path(old, &mut old_path).and_then(|old| {
+                canonical_path(new, &mut new_path).and_then(|new| fs::rename(old, new))
+            });
+            if let Err(error) = result {
+                kprintln!("mv: {}", error);
             }
         }
         "write" | "append" => {
@@ -330,11 +388,14 @@ fn execute(line: &str) {
             };
             let args = trimmed[cmd.len()..].trim_start();
             let text = args[name.len()..].trim_start().as_bytes();
-            let result = if cmd == "write" {
-                fs::write_file(name, text)
-            } else {
-                fs::append_file(name, text)
-            };
+            let mut path = [0; 48];
+            let result = canonical_path(name, &mut path).and_then(|name| {
+                if cmd == "write" {
+                    fs::write_file(name, text)
+                } else {
+                    fs::append_file(name, text)
+                }
+            });
             if let Err(error) = result {
                 kprintln!("{}: {}", cmd, error);
             }
