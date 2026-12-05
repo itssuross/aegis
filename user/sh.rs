@@ -24,6 +24,8 @@ const SYS_GETPID: u64 = 214;
 const SYS_NETINFO: u64 = 216;
 const SYS_CLOCK_GETTIME: u64 = 222;
 const SYS_PROCINFO: u64 = 223;
+const SYS_CHDIR: u64 = 227;
+const SYS_GETCWD: u64 = 228;
 
 const O_RDONLY: usize = 0;
 const O_WRONLY: usize = 1;
@@ -113,6 +115,16 @@ fn sys_open(path: &str, flags: usize) -> i64 {
 fn sys_unlink(path: &str) -> i64 {
     // SAFETY: The path points to readable UTF-8 bytes for the duration of the syscall.
     unsafe { syscall(SYS_UNLINK, path.as_ptr() as usize, path.len(), 0, 0) }
+}
+
+fn sys_chdir(path: &str) -> i64 {
+    // SAFETY: The path bytes are readable for the duration of the syscall.
+    unsafe { syscall(SYS_CHDIR, path.as_ptr() as usize, path.len(), 0, 0) }
+}
+
+fn sys_getcwd(buf: &mut [u8]) -> i64 {
+    // SAFETY: The buffer is writable for the duration of the syscall.
+    unsafe { syscall(SYS_GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0, 0) }
 }
 
 fn sys_fsinfo(stats: &mut [u32; 5]) -> i64 {
@@ -642,7 +654,7 @@ fn execute_stage(
     match command {
         "" => {}
         "help" => print(concat!(
-            "help\necho <text>\nfsinfo\nls\ncat <file>\ntouch <file>\n",
+            "help\necho <text>\nfsinfo\nls\ncd [path]\npwd\ncat <file>\ntouch <file>\n",
             "write <file> <text>\nappend <file> <text>\nrm <file>\n",
             "uptime\npid\nnetinfo\nrand [N]\nrun <file> [args ...]\nkill <pid> [sig]\npipetest\nexit [code]\n",
             "jobs\nwait [pid]\n",
@@ -658,6 +670,29 @@ fn execute_stage(
         "netinfo" => print("usage: netinfo\n"),
         "ls" if arg.is_empty() => ls(),
         "ls" => print("usage: ls\n"),
+        "cd" => {
+            let path = if arg.is_empty() { "/" } else { arg.trim_end() };
+            let result = sys_chdir(path);
+            if result < 0 {
+                let _ = writeln!(
+                    Output(STDERR),
+                    "cd: cannot change directory to {path} ({result})"
+                );
+            }
+        }
+        "pwd" if arg.is_empty() => {
+            let mut cwd = [0; NAME_CAPACITY];
+            let len = sys_getcwd(&mut cwd);
+            if len > 0 && len as usize <= cwd.len() {
+                let _ =
+                    write_all(STDOUT, &cwd[..len as usize]).and_then(|()| write_all(STDOUT, b"\n"));
+            } else {
+                let _ = writeln!(Output(STDERR), "pwd: cannot read working directory ({len})");
+            }
+        }
+        "pwd" => {
+            let _ = Output(STDERR).write_str("usage: pwd\n");
+        }
         "cat" => cat(arg.trim_end(), has_input, interactive),
         "touch" | "rm" => {
             let path = arg.trim_end();
