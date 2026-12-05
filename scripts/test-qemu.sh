@@ -4,6 +4,7 @@ set -e
 cargo build
 cargo build --release
 
+boot_banner="Aegis Kernel v0.14.0 booted on AArch64 (EL1)"
 kernel="${CARGO_TARGET_DIR:-target}/aarch64-unknown-none/debug/aegis"
 case "$kernel" in
     /*) ;;
@@ -28,8 +29,8 @@ cleanup() {
     stop_job "$watchdog_pid"
     stop_job "$feeder_pid"
     stop_job "$qemu_pid"
-    rm -f "$tmpdir/boot1.log" "$tmpdir/boot2.log" "$fifo" "$tmpdir/disk.img" \
-        "$tmpdir/scripts" "$tmpdir/user"
+    rm -f "$tmpdir/boot1.log" "$tmpdir/boot2.log" "$tmpdir/boot1.console.log" \
+        "$tmpdir/boot2.console.log" "$fifo" "$tmpdir/disk.img" "$tmpdir/scripts" "$tmpdir/user"
     rmdir "$tmpdir"
 }
 trap cleanup EXIT
@@ -120,6 +121,13 @@ boot_one() {
     run_command "write persist.txt hello-aegis-fs"
     run_command "append persist.txt -v2"
     run_command "cat persist.txt"
+    run_command "vmstat"
+    run_command "balloon inflate 8"
+    run_command "balloon status"
+    run_command "meminfo"
+    run_command "balloon deflate 8"
+    run_command "balloon"
+    run_command "meminfo"
     run_command "halt"
 }
 
@@ -256,7 +264,7 @@ run_boot() {
     : > "$log"
     (
         cd "$tmpdir"
-        exec ./scripts/run-qemu.sh "$kernel"
+        AEGIS_VIRTIO_CONSOLE_LOG="$1.console.log" exec ./scripts/run-qemu.sh "$kernel"
     ) < "$fifo" > "$log" 2>&1 &
     qemu_pid=$!
 
@@ -296,6 +304,12 @@ run_boot() {
     assert_contains "[net] virtio-net initialized mac="
     assert_contains "[fs] mounted AegisFS"
     assert_contains "[rng] virtio-rng initialized"
+    assert_line "$boot_banner"
+    assert_line "[virtio] balloon initialized"
+    assert_line "[virtio] console initialized"
+    if ! printf '%s\n' "$boot_banner" | cmp -s - "$tmpdir/$1.console.log"; then
+        fail "expected the boot banner on the VirtIO console"
+    fi
     assert_contains "Halting via PSCI..."
     if grep -Fq "warning:" "$log"; then
         fail "unexpected warning"
@@ -309,6 +323,37 @@ fi
 assert_gateway_ping "aegis> ping 10.0.2.2 2"
 assert_contains "AegisFS: 512 sectors"
 assert_line "hello-aegis-fs-v2"
+vmstat=$(command_output "aegis> vmstat")
+for device in virtio-blk virtio-rng virtio-net virtio-console virtio-balloon; do
+    if ! printf '%s\n' "$vmstat" | grep -Fxq "$device: active"; then
+        fail "expected $device to be active in vmstat"
+    fi
+done
+if ! printf '%s\n' "$vmstat" | grep -Fxq "  TX bytes: $((${#boot_banner} + 1))" ||
+    ! printf '%s\n' "$vmstat" | grep -Fxq "  TX batches: 1"; then
+    fail "expected one VirtIO console TX batch containing the complete boot banner"
+fi
+
+balloon_inflated="virtio-balloon: active
+  inflated: 8 pages
+  target: 0 pages
+  reclaimed: 32 KiB"
+balloon_empty="virtio-balloon: active
+  inflated: 0 pages
+  target: 0 pages
+  reclaimed: 0 KiB"
+assert_command_output "aegis> balloon inflate 8" "inflated 8 pages (32 KiB)
+$balloon_inflated"
+assert_command_output "aegis> balloon status" "$balloon_inflated"
+if ! command_output "aegis> meminfo" | grep -Fxq "  used      : 8 frames"; then
+    fail "expected 8 used PMM frames while the balloon is inflated"
+fi
+assert_command_output "aegis> balloon deflate 8" "deflated 8 pages (32 KiB)
+$balloon_empty"
+assert_command_output "aegis> balloon" "$balloon_empty"
+if ! command_output "aegis> meminfo" 2 | grep -Fxq "  used      : 0 frames"; then
+    fail "expected 0 used PMM frames after balloon deflation and before halt"
+fi
 
 run_boot boot2 boot_two
 assert_line "hello-aegis-fs-v2"
@@ -536,4 +581,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence, directories and cwd, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
+echo "PASS: VirtIO-Balloon inflate/deflate and PMM accounting, VirtIO-Console batched output, VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence, directories and cwd, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
