@@ -8,6 +8,8 @@ const TOTAL_SECTORS: usize = 512;
 const MAX_ENTRIES: usize = 32;
 const ENTRY_SIZE: usize = 64;
 const NAME_SIZE: usize = 48;
+const ENTRY_KIND_FILE: u8 = 0;
+const ENTRY_KIND_DIR: u8 = 1;
 const ENTRIES_PER_SECTOR: usize = SECTOR_SIZE / ENTRY_SIZE;
 const DIRECTORY_START: usize = 1;
 const DATA_START: usize = DIRECTORY_START + MAX_ENTRIES / ENTRIES_PER_SECTOR;
@@ -33,22 +35,36 @@ pub struct FsStats {
 #[derive(Clone, Copy)]
 struct DirEntry {
     name: [u8; NAME_SIZE],
+    kind: u8,
     start_sector: u32,
     size: u32,
     capacity_sectors: u32,
 }
 
 impl DirEntry {
+    fn new(name: &str, kind: u8) -> Self {
+        let mut entry = Self {
+            name: [0; NAME_SIZE],
+            kind,
+            start_sector: 0,
+            size: 0,
+            capacity_sectors: 0,
+        };
+        entry.name[..name.len()].copy_from_slice(name.as_bytes());
+        entry
+    }
+
     fn decode(bytes: &[u8]) -> Result<Option<Self>, &'static str> {
-        match read_u32(bytes, 48) {
-            0 => return Ok(None),
-            1 => {}
+        match bytes[48] {
+            0 if bytes[49..52] == [0; 3] => return Ok(None),
+            1 if bytes[50..52] == [0; 2] => {}
             _ => return Err("fs: invalid directory flags"),
         }
 
         let name = bytes[..NAME_SIZE].try_into().unwrap();
         let entry = Self {
             name,
+            kind: bytes[49],
             start_sector: read_u32(bytes, 52),
             size: read_u32(bytes, 56),
             capacity_sectors: read_u32(bytes, 60),
@@ -59,6 +75,15 @@ impl DirEntry {
         validate_name(name)?;
         if entry.name[name_end..].iter().any(|&byte| byte != 0) {
             return Err("fs: invalid filename padding");
+        }
+        match entry.kind {
+            ENTRY_KIND_FILE => {}
+            ENTRY_KIND_DIR
+                if entry.start_sector == 0 && entry.size == 0 && entry.capacity_sectors == 0 =>
+            {
+                return Ok(Some(entry));
+            }
+            _ => return Err("fs: invalid directory entry type or extent"),
         }
 
         let start = entry.start_sector as usize;
@@ -77,7 +102,7 @@ impl DirEntry {
 
     fn encode(&self, bytes: &mut [u8]) {
         bytes[..NAME_SIZE].copy_from_slice(&self.name);
-        bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&[1, self.kind, 0, 0]);
         bytes[52..56].copy_from_slice(&self.start_sector.to_le_bytes());
         bytes[56..60].copy_from_slice(&self.size.to_le_bytes());
         bytes[60..64].copy_from_slice(&self.capacity_sectors.to_le_bytes());
@@ -93,7 +118,10 @@ impl DirEntry {
 
     fn overlaps(&self, start: usize, capacity: usize) -> bool {
         let own_start = self.start_sector as usize;
-        start < own_start + self.capacity_sectors as usize && own_start < start + capacity
+        self.kind == ENTRY_KIND_FILE
+            && capacity != 0
+            && start < own_start + self.capacity_sectors as usize
+            && own_start < start + capacity
     }
 }
 
@@ -113,6 +141,9 @@ impl Filesystem {
 
     fn meta(&self, entry_idx: usize) -> Option<FileMeta> {
         let entry = self.entries.get(entry_idx)?.as_ref()?;
+        if entry.kind != ENTRY_KIND_FILE {
+            return None;
+        }
         Some(FileMeta {
             entry_idx,
             start_sector: entry.start_sector as usize,
@@ -120,6 +151,28 @@ impl Filesystem {
             capacity_sectors: entry.capacity_sectors as usize,
             revision: self.revisions[entry_idx],
         })
+    }
+
+    fn file_index(&self, name: &str) -> Result<usize, &'static str> {
+        if name.is_empty() {
+            return Err("fs: is a directory");
+        }
+        let index = self.index(name).ok_or("fs: file not found")?;
+        if self.entries[index].unwrap().kind == ENTRY_KIND_DIR {
+            return Err("fs: is a directory");
+        }
+        Ok(index)
+    }
+
+    fn require_dir(&self, name: &str) -> Result<(), &'static str> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let index = self.index(name).ok_or("fs: file not found")?;
+        if self.entries[index].unwrap().kind != ENTRY_KIND_DIR {
+            return Err("fs: not a directory");
+        }
+        Ok(())
     }
 
     fn allocate(&self, capacity: usize) -> Result<usize, &'static str> {
@@ -141,45 +194,28 @@ impl Filesystem {
         entry_idx: usize,
         entry: Option<DirEntry>,
     ) -> Result<(), &'static str> {
-        let mut block = [0; SECTOR_SIZE];
         let sector_idx = entry_idx / ENTRIES_PER_SECTOR;
         let first = sector_idx * ENTRIES_PER_SECTOR;
-        for (index, bytes) in block.chunks_exact_mut(ENTRY_SIZE).enumerate() {
-            let index = first + index;
-            let value = if index == entry_idx {
-                entry
-            } else {
-                self.entries[index]
-            };
-            if let Some(value) = value {
-                value.encode(bytes);
-            }
-        }
-
-        blk::write_sector(DIRECTORY_START + sector_idx, &block)?;
+        let mut entries = [None; ENTRIES_PER_SECTOR];
+        entries.copy_from_slice(&self.entries[first..first + ENTRIES_PER_SECTOR]);
+        entries[entry_idx - first] = entry;
+        write_directory_sector(sector_idx, &entries)?;
         self.entries[entry_idx] = entry;
         self.revisions[entry_idx] = self.revisions[entry_idx].wrapping_add(1);
         Ok(())
     }
 
     fn update_file(&mut self, name: &str, data: &[u8], append: bool) -> Result<(), &'static str> {
+        self.require_dir(parent_and_basename(name).0)?;
         let entry_idx = self
             .index(name)
             .or_else(|| self.entries.iter().position(Option::is_none))
             .ok_or("fs: directory full")?;
         let mut entry = match self.entries[entry_idx] {
+            Some(entry) if entry.kind == ENTRY_KIND_DIR => return Err("fs: is a directory"),
             Some(_) if append && data.is_empty() => return Ok(()),
             Some(entry) => entry,
-            None => {
-                let mut entry = DirEntry {
-                    name: [0; NAME_SIZE],
-                    start_sector: 0,
-                    size: 0,
-                    capacity_sectors: 0,
-                };
-                entry.name[..name.len()].copy_from_slice(name.as_bytes());
-                entry
-            }
+            None => DirEntry::new(name, ENTRY_KIND_FILE),
         };
         if !append {
             entry.size = 0;
@@ -233,10 +269,65 @@ fn read_u32(bytes: &[u8], offset: usize) -> u32 {
 }
 
 fn validate_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() || name.len() >= NAME_SIZE || name.contains(['/', '\0']) {
+    if name.len() >= NAME_SIZE {
+        return Err("fs: path too long");
+    }
+    if name.contains('\0') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err("fs: invalid filename");
     }
     Ok(())
+}
+
+fn parent_and_basename(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn child_suffix<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    path.strip_prefix(parent)
+        .filter(|suffix| suffix.starts_with('/'))
+}
+
+fn write_directory_sector(sector: usize, entries: &[Option<DirEntry>]) -> Result<(), &'static str> {
+    let mut block = [0; SECTOR_SIZE];
+    for (entry, bytes) in entries.iter().zip(block.chunks_exact_mut(ENTRY_SIZE)) {
+        if let Some(entry) = entry {
+            entry.encode(bytes);
+        }
+    }
+    blk::write_sector(DIRECTORY_START + sector, &block)
+}
+
+pub fn normalize_path(cwd: &str, path: &str, out: &mut [u8; 48]) -> Result<usize, &'static str> {
+    let cwd = if path.starts_with('/') { "" } else { cwd };
+    if path.contains('\0') || cwd.contains('\0') {
+        return Err("fs: invalid filename");
+    }
+
+    let mut start = NAME_SIZE;
+    let mut parents = 0;
+    for component in path.rsplit('/').chain(cwd.rsplit('/')) {
+        match component {
+            "" | "." => {}
+            ".." => parents += 1,
+            _ if parents != 0 => parents -= 1,
+            _ => {
+                let separator = usize::from(start != NAME_SIZE);
+                if component.len() >= start - separator {
+                    return Err("fs: path too long");
+                }
+                if separator != 0 {
+                    start -= 1;
+                    out[start] = b'/';
+                }
+                start -= component.len();
+                out[start..start + component.len()].copy_from_slice(component.as_bytes());
+            }
+        }
+    }
+    let len = NAME_SIZE - start;
+    out.copy_within(start.., 0);
+    out[len..].fill(0);
+    Ok(len)
 }
 
 pub fn init() -> Result<(), &'static str> {
@@ -279,6 +370,9 @@ pub fn init() -> Result<(), &'static str> {
             }
         }
     }
+    for entry in fs.entries.iter().flatten() {
+        fs.require_dir(parent_and_basename(entry.name()).0)?;
+    }
     *mounted = Some(fs);
     Ok(())
 }
@@ -289,12 +383,149 @@ pub fn find(name: &str) -> Option<FileMeta> {
     fs.meta(fs.index(name)?)
 }
 
-#[allow(dead_code, reason = "consumed by SYS_READDIR")]
 pub fn entry_at(index: usize, name_out: &mut [u8; 48]) -> Option<(usize, usize)> {
+    entry_in_dir("", index, name_out).map(|(len, size, _)| (len, size))
+}
+
+pub fn entry_in_dir(
+    dir_canonical: &str,
+    index: usize,
+    name_out: &mut [u8; 48],
+) -> Option<(usize, usize, bool)> {
     let mounted = FS.lock();
-    let entry = mounted.as_ref()?.entries.iter().flatten().nth(index)?;
-    *name_out = entry.name;
-    Some((entry.name_len(), entry.size as usize))
+    let entry = mounted
+        .as_ref()?
+        .entries
+        .iter()
+        .flatten()
+        .filter(|entry| parent_and_basename(entry.name()).0 == dir_canonical)
+        .nth(index)?;
+    let basename = parent_and_basename(entry.name()).1;
+    name_out.fill(0);
+    name_out[..basename.len()].copy_from_slice(basename.as_bytes());
+    Some((
+        basename.len(),
+        entry.size as usize,
+        entry.kind == ENTRY_KIND_DIR,
+    ))
+}
+
+pub fn is_dir(canonical_path: &str) -> bool {
+    canonical_path.is_empty()
+        || FS
+            .lock()
+            .as_ref()
+            .is_some_and(|fs| fs.require_dir(canonical_path).is_ok())
+}
+
+pub fn exists(canonical_path: &str) -> bool {
+    canonical_path.is_empty()
+        || FS
+            .lock()
+            .as_ref()
+            .is_some_and(|fs| fs.index(canonical_path).is_some())
+}
+
+pub fn mkdir(canonical_path: &str) -> Result<(), &'static str> {
+    validate_name(canonical_path)?;
+    let mut mounted = FS.lock();
+    let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
+    if fs.index(canonical_path).is_some() {
+        return Err("fs: entry already exists");
+    }
+    fs.require_dir(parent_and_basename(canonical_path).0)?;
+    let index = fs
+        .entries
+        .iter()
+        .position(Option::is_none)
+        .ok_or("fs: directory full")?;
+    fs.store_entry(index, Some(DirEntry::new(canonical_path, ENTRY_KIND_DIR)))
+}
+
+pub fn rmdir(canonical_path: &str) -> Result<(), &'static str> {
+    validate_name(canonical_path)?;
+    let mut mounted = FS.lock();
+    let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
+    fs.require_dir(canonical_path)?;
+    if fs
+        .entries
+        .iter()
+        .flatten()
+        .any(|entry| child_suffix(entry.name(), canonical_path).is_some())
+    {
+        return Err("fs: directory not empty");
+    }
+    fs.store_entry(fs.index(canonical_path).unwrap(), None)
+}
+
+pub fn rename(old_canonical: &str, new_canonical: &str) -> Result<(), &'static str> {
+    validate_name(old_canonical)?;
+    validate_name(new_canonical)?;
+    let mut mounted = FS.lock();
+    let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
+    let index = fs.index(old_canonical).ok_or("fs: file not found")?;
+    if fs.index(new_canonical).is_some() {
+        return Err("fs: entry already exists");
+    }
+    let is_dir = fs.entries[index].unwrap().kind == ENTRY_KIND_DIR;
+    if is_dir && child_suffix(new_canonical, old_canonical).is_some() {
+        return Err("fs: cannot move directory into itself");
+    }
+    fs.require_dir(parent_and_basename(new_canonical).0)?;
+
+    let mut entries = fs.entries;
+    let mut changed = [false; DATA_START - DIRECTORY_START];
+    for (slot, entry) in entries.iter_mut().enumerate() {
+        let Some(entry) = entry else { continue };
+        let suffix = if slot == index {
+            ""
+        } else if is_dir {
+            let Some(suffix) = child_suffix(entry.name(), old_canonical) else {
+                continue;
+            };
+            suffix
+        } else {
+            continue;
+        };
+        let len = new_canonical.len() + suffix.len();
+        if len >= NAME_SIZE {
+            return Err("fs: path too long");
+        }
+        let mut name = [0; NAME_SIZE];
+        name[..new_canonical.len()].copy_from_slice(new_canonical.as_bytes());
+        name[new_canonical.len()..len].copy_from_slice(suffix.as_bytes());
+        entry.name = name;
+        changed[slot / ENTRIES_PER_SECTOR] = true;
+    }
+
+    for (sector, &changed_sector) in changed.iter().enumerate() {
+        if !changed_sector {
+            continue;
+        }
+        let first = sector * ENTRIES_PER_SECTOR;
+        if let Err(error) =
+            write_directory_sector(sector, &entries[first..first + ENTRIES_PER_SECTOR])
+        {
+            let mut restored = true;
+            for (sector, &changed_sector) in changed[..=sector].iter().enumerate() {
+                if changed_sector {
+                    let first = sector * ENTRIES_PER_SECTOR;
+                    restored &= write_directory_sector(
+                        sector,
+                        &fs.entries[first..first + ENTRIES_PER_SECTOR],
+                    )
+                    .is_ok();
+                }
+            }
+            if !restored {
+                *mounted = None;
+                return Err("fs: directory rename rollback failed");
+            }
+            return Err(error);
+        }
+    }
+    fs.entries = entries;
+    Ok(())
 }
 
 fn read_extent(meta: &FileMeta, mut offset: usize, dst: &mut [u8]) -> Result<usize, &'static str> {
@@ -327,15 +558,20 @@ pub fn read_at(meta: &FileMeta, offset: usize, dst: &mut [u8]) -> Result<usize, 
 pub fn read_named_at(name: &str, offset: usize, dst: &mut [u8]) -> Result<usize, &'static str> {
     let mounted = FS.lock();
     let fs = mounted.as_ref().ok_or("fs: AegisFS not mounted")?;
-    let index = fs.index(name).ok_or("fs: file not found")?;
+    let index = fs.file_index(name)?;
     read_extent(&fs.meta(index).unwrap(), offset, dst)
 }
 
 pub fn read_file(name: &str) -> Result<Vec<u8>, &'static str> {
+    if name.is_empty() {
+        return Err("fs: invalid filename");
+    }
+    let mut canonical = [0; NAME_SIZE];
+    let len = normalize_path("/", name, &mut canonical)?;
+    let name = core::str::from_utf8(&canonical[..len]).unwrap();
     let mounted = FS.lock();
     let fs = mounted.as_ref().ok_or("fs: AegisFS not mounted")?;
-    let name = name.strip_prefix("./").unwrap_or(name);
-    let index = fs.index(name).ok_or("fs: file not found")?;
+    let index = fs.file_index(name)?;
     let meta = fs.meta(index).unwrap();
     let mut bytes = Vec::new();
     bytes
@@ -379,10 +615,16 @@ pub fn append_file(name: &str, data: &[u8]) -> Result<(), &'static str> {
 }
 
 pub fn open_file(name: &str, create: bool, truncate: bool) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("fs: is a directory");
+    }
     validate_name(name)?;
     let mut mounted = FS.lock();
     let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
     match fs.index(name) {
+        Some(index) if fs.entries[index].unwrap().kind == ENTRY_KIND_DIR => {
+            Err("fs: is a directory")
+        }
         Some(_) if !truncate => Ok(()),
         None if !create => Err("fs: file not found"),
         _ => fs.update_file(name, &[], false),
@@ -392,7 +634,7 @@ pub fn open_file(name: &str, create: bool, truncate: bool) -> Result<(), &'stati
 fn write_existing(name: &str, offset: Option<usize>, data: &[u8]) -> Result<usize, &'static str> {
     let mut mounted = FS.lock();
     let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
-    let index = fs.index(name).ok_or("fs: file not found")?;
+    let index = fs.file_index(name)?;
     let entry = fs.entries[index].unwrap();
     let offset = offset.unwrap_or(entry.size as usize);
     if data.is_empty() {
@@ -411,10 +653,13 @@ pub fn append_at_end(name: &str, data: &[u8]) -> Result<usize, &'static str> {
 }
 
 pub fn remove_file(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("fs: is a directory");
+    }
     validate_name(name)?;
     let mut mounted = FS.lock();
     let fs = mounted.as_mut().ok_or("fs: AegisFS not mounted")?;
-    let index = fs.index(name).ok_or("fs: file not found")?;
+    let index = fs.file_index(name)?;
     fs.store_entry(index, None)
 }
 
