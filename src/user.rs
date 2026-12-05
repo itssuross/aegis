@@ -1375,6 +1375,65 @@ pub fn sys_netinfo(out: &mut NetInfo) -> i64 {
     0
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct VmStat {
+    pub blk_available: u8,
+    pub rng_available: u8,
+    pub net_available: u8,
+    pub console_available: u8,
+    pub balloon_available: u8,
+    pub _pad: [u8; 3],
+    pub console_tx_bytes: u64,
+    pub console_tx_batches: u64,
+    pub console_rx_bytes: u64,
+    pub balloon_inflated_pages: u64,
+    pub balloon_target_pages: u32,
+    pub _pad2: u32,
+}
+
+const _: () = assert!(size_of::<VmStat>() == 48);
+const _: () = assert!(core::mem::offset_of!(VmStat, console_tx_bytes) == 8);
+const _: () = assert!(core::mem::offset_of!(VmStat, balloon_target_pages) == 40);
+
+pub fn sys_vmstat(out: &mut VmStat) -> i64 {
+    let (console_available, console_tx_bytes, console_tx_batches, console_rx_bytes) =
+        crate::console_dev::stats();
+    let (balloon_available, inflated, balloon_target_pages) = crate::balloon::stats();
+    *out = VmStat {
+        blk_available: u8::from(crate::blk::is_available()),
+        rng_available: u8::from(crate::rng::is_available()),
+        net_available: u8::from(crate::net_dev::is_available()),
+        console_available: u8::from(console_available),
+        balloon_available: u8::from(balloon_available),
+        _pad: [0; 3],
+        console_tx_bytes,
+        console_tx_batches,
+        console_rx_bytes,
+        balloon_inflated_pages: inflated as u64,
+        balloon_target_pages,
+        _pad2: 0,
+    };
+    0
+}
+
+pub fn sys_balloon(op: u64, pages: usize) -> i64 {
+    if !crate::balloon::is_available() {
+        return ENODEV;
+    }
+
+    match op {
+        0 => crate::balloon::stats().1 as i64,
+        1 if (1..=256).contains(&pages) => {
+            crate::balloon::inflate(pages).map_or(ENOMEM, |count| count as i64)
+        }
+        2 if (1..=256).contains(&pages) => {
+            crate::balloon::deflate(pages).map_or(EINVAL, |count| count as i64)
+        }
+        _ => EINVAL,
+    }
+}
+
 pub fn sys_ping(dst_ip_be: u32, seq: u16, timeout_ms: u64) -> i64 {
     if !crate::net_dev::is_available() {
         return ENODEV;
