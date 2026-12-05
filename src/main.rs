@@ -71,7 +71,7 @@ unsafe extern "C" {
 
 pub static DEMO_WORKERS_DONE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-const BOOT_BANNER: &str = "Aegis Kernel v0.14.0 booted on AArch64 (EL1)\n";
+const BOOT_BANNER: &str = "Aegis Kernel v0.15.0 booted on AArch64 (EL1)\n";
 
 fn current_el() -> u64 {
     let el: u64;
