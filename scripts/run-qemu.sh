@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 set -e
 
-programs="hello sh wc echo cat ls free memtest ping ps sleep"
-files="readme.txt motd.txt hello.elf sh.elf wc.elf echo.elf cat.elf ls.elf free.elf memtest.elf ping.elf ps.elf sleep.elf"
+programs="hello sh wc echo cat ls free memtest ping ps sleep mkdir rmdir mv"
+files="readme.txt motd.txt hello.elf sh.elf wc.elf echo.elf cat.elf ls.elf free.elf memtest.elf ping.elf ps.elf sleep.elf mkdir.elf rmdir.elf mv.elf"
 
 if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
     [ user/hello.rs -nt disk.img ] || [ user/sh.rs -nt disk.img ] ||
@@ -11,6 +11,8 @@ if ! [ -f disk.img ] || [ scripts/run-qemu.sh -nt disk.img ] ||
     [ user/free.rs -nt disk.img ] || [ user/memtest.rs -nt disk.img ] ||
     [ user/ping.rs -nt disk.img ] || [ user/ps.rs -nt disk.img ] ||
     [ user/sleep.rs -nt disk.img ] ||
+    [ user/mkdir.rs -nt disk.img ] || [ user/rmdir.rs -nt disk.img ] ||
+    [ user/mv.rs -nt disk.img ] ||
     [ "$(dd if=disk.img bs=8 count=1 2>/dev/null)" != AEGISFS1 ]; then
     tmpdir=$(mktemp -d ./.aegis-disk.XXXXXX)
     cleanup_disk_build() {
