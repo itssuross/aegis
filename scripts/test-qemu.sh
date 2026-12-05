@@ -402,8 +402,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.15.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.15.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v1.0.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v1.0.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
