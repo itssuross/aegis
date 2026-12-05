@@ -1,7 +1,13 @@
 [package]
 name = "aegis"
-version = "0.15.0"
+version = "1.0.0"
 edition = "2024"
+description = "A freestanding AArch64 hobbyist kernel for QEMU virt"
+license = "MIT"
+repository = "https://github.com/itssuross/aegis"
+readme = "README.md"
+keywords = ["aarch64", "arm64", "kernel", "no-std", "os"]
+categories = ["embedded", "no-std", "os"]
 
 [[bin]]
 name = "aegis"
