@@ -37,6 +37,11 @@ const SYS_MPROTECT: u64 = 220;
 const SYS_NANOSLEEP: u64 = 221;
 const SYS_CLOCK_GETTIME: u64 = 222;
 const SYS_PROCINFO: u64 = 223;
+const SYS_MKDIR: u64 = 224;
+const SYS_RMDIR: u64 = 225;
+const SYS_RENAME: u64 = 226;
+const SYS_CHDIR: u64 = 227;
+const SYS_GETCWD: u64 = 228;
 
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -307,6 +312,24 @@ fn dispatch_syscall(frame: &El0TrapFrame) -> i64 {
         }
         SYS_OPEN => with_user_path(x0, x1, |path| crate::user::sys_open(path, x2 as u32)),
         SYS_UNLINK => with_user_path(x0, x1, crate::user::sys_unlink),
+        SYS_MKDIR => with_user_path(x0, x1, crate::user::sys_mkdir),
+        SYS_RMDIR => with_user_path(x0, x1, crate::user::sys_rmdir),
+        SYS_RENAME => with_user_path(x0, x1, |old| {
+            with_user_path(x2, x3, |new| crate::user::sys_rename(old, new))
+        }),
+        SYS_CHDIR => with_user_path(x0, x1, crate::user::sys_chdir),
+        SYS_GETCWD => {
+            if !user_ptr_writable(x0, x1) {
+                return EFAULT;
+            }
+            let dst = if x1 == 0 {
+                &mut []
+            } else {
+                // SAFETY: The calling process owns the validated writable destination.
+                unsafe { core::slice::from_raw_parts_mut(x0 as *mut u8, x1) }
+            };
+            crate::user::sys_getcwd(dst)
+        }
         SYS_FSINFO => {
             if !user_ptr_writable(x0, size_of::<[u32; 5]>()) {
                 return EFAULT;
