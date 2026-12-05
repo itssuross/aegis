@@ -4,7 +4,13 @@ set -e
 cargo build
 cargo build --release
 
-boot_banner="Aegis Kernel v0.14.0 booted on AArch64 (EL1)"
+boot_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+boot_banner="Aegis Kernel v$boot_version booted on AArch64 (EL1)"
+allowed_qemu_notice=""
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] &&
+    [ "$(sysctl -n hw.pagesize)" = 16384 ]; then
+    allowed_qemu_notice="qemu-system-aarch64: warning: Balloon used with backing page size > 4kiB, this may not be reliable"
+fi
 kernel="${CARGO_TARGET_DIR:-target}/aarch64-unknown-none/debug/aegis"
 case "$kernel" in
     /*) ;;
@@ -54,9 +60,23 @@ assert_line() {
     tr -d '\r' < "$log" | grep -Fxq "$1" || fail "expected line missing: $1"
 }
 
-command_output() {
-    awk -v command="$1" -v occurrence="${2:-1}" '
+assert_no_warnings() {
+    if awk -v allowed="$allowed_qemu_notice" '
         { sub(/\r$/, "") }
+        $0 != allowed && tolower($0) ~ /warning:/ { exit 1 }
+    ' "$log"; then
+        return
+    fi
+    if [ -n "$qemu_pid" ]; then
+        kill "$qemu_pid" 2>/dev/null || true
+    fi
+    fail "unexpected warning"
+}
+
+command_output() {
+    awk -v command="$1" -v occurrence="${2:-1}" -v allowed="$allowed_qemu_notice" '
+        { sub(/\r$/, "") }
+        allowed != "" && $0 == allowed { next }
         capture && /^(aegis|sh)> / { exit }
         capture { print }
         $0 == command && ++seen == occurrence { capture = 1 }
@@ -92,6 +112,7 @@ assert_gateway_ping() {
 wait_for_log() {
     ticks=0
     while [ "$ticks" -lt 200 ]; do
+        assert_no_warnings
         if [ "$(grep -Fc "$1" "$log")" -ge "${2:-1}" ]; then
             return 0
         fi
@@ -102,15 +123,26 @@ wait_for_log() {
     return 1
 }
 
+send_line() {
+    serial_pending=$1
+    while [ -n "$serial_pending" ]; do
+        serial_tail=${serial_pending#?}
+        printf '%s' "${serial_pending%"$serial_tail"}"
+        serial_pending=$serial_tail
+        sleep 0.005
+    done
+    printf '\n'
+}
+
 run_command() {
     wait_for_log "aegis> " "$prompt"
-    printf '%s\n' "$1"
+    send_line "$1"
     prompt=$((prompt + 1))
 }
 
 run_shell_command() {
     wait_for_log "sh> " "$shell_prompt"
-    printf '%s\n' "$1"
+    send_line "$1"
     shell_prompt=$((shell_prompt + 1))
 }
 
@@ -152,6 +184,8 @@ boot_two() {
     run_command "exec sh.elf"
 
     shell_prompt=1
+    run_shell_command "vmstat.elf"
+    run_shell_command "vmstat.elf --balloon-test"
     run_shell_command "ps.elf"
     run_shell_command "sleep.elf 40"
     run_shell_command "sleep.elf 5000 &"
@@ -247,7 +281,7 @@ boot_two() {
 
     run_shell_command "run cat.elf"
     wait_for_log "sh> run cat.elf"
-    printf '%s\n' "foreground-cat-ready"
+    send_line "foreground-cat-ready"
     wait_for_log "foreground-cat-ready"
     printf '\003'
     run_shell_command "echo shell survived Ctrl-C"
@@ -292,6 +326,7 @@ run_boot() {
     qemu_pid=""
     stop_job "$watchdog_pid"
     watchdog_pid=""
+    assert_no_warnings
     if [ "$qemu_status" -ne 0 ]; then
         fail "QEMU exited with status $qemu_status"
     fi
@@ -311,9 +346,6 @@ run_boot() {
         fail "expected the boot banner on the VirtIO console"
     fi
     assert_contains "Halting via PSCI..."
-    if grep -Fq "warning:" "$log"; then
-        fail "unexpected warning"
-    fi
 }
 
 run_boot boot1 boot_one
@@ -370,8 +402,8 @@ if ! awk '
 fi
 
 assert_contains "active cores: 4/4"
-if ! command_output "aegis> info" | grep -Fxq "Aegis v0.14.0 (aarch64-unknown-none)"; then
-    fail "expected Aegis v0.14.0 from info"
+if ! command_output "aegis> info" | grep -Fxq "Aegis v0.15.0 (aarch64-unknown-none)"; then
+    fail "expected Aegis v0.15.0 from info"
 fi
 assert_contains "KernelVMA  : 0xFFFF_FF80_4008_0000 (TTBR1_EL1)"
 assert_contains "[pmm]"
@@ -406,6 +438,19 @@ assert_shell_line() {
 }
 
 assert_shell_line "Aegis EL0 shell (sh.elf) — type 'help'"
+el0_vmstat="virtio-blk: active
+virtio-rng: active
+virtio-net: active
+virtio-console: active
+  TX bytes: $((${#boot_banner} + 1))
+  TX batches: 1
+  RX bytes: 0
+virtio-balloon: active
+  inflated: 0 pages
+  target: 0 pages"
+assert_command_output "sh> vmstat.elf" "$el0_vmstat"
+assert_command_output "sh> vmstat.elf --balloon-test" "$el0_vmstat
+[vmstat] balloon-ok"
 for command in "help" "echo <text>" "fsinfo" "ls" "cd [path]" "pwd" "cat <file>" "touch <file>" \
     "write <file> <text>" "append <file> <text>" "rm <file>" \
     "uptime" "pid" "netinfo" "rand [N]" "run <file> [args ...]" "kill <pid> [sig]" \
@@ -488,7 +533,7 @@ fi
 assert_gateway_ping "sh> ping.elf 10.0.2.2 2"
 assert_shell_line "hello from el0 shell"
 assert_shell_line "Welcome to Aegis!"
-if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 17/32 files$'; then
+if ! command_output "sh> fsinfo" | grep -Eq '^AegisFS: 512 sectors \([0-9]+ used, [0-9]+ free\), 18/32 files$'; then
     fail "expected EL0 fsinfo to count the file created by touch"
 fi
 assert_shell_line "contents-that-touch-must-preserve"
@@ -506,7 +551,7 @@ assert_shell_line "[pipetest] ok"
 assert_shell_line "[exec] exited with code 0"
 assert_rand_output "sh> rand 2"
 listing=$(command_output "sh> ls.elf")
-for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf ps.elf sleep.elf mkdir.elf rmdir.elf mv.elf; do
+for file in echo.elf cat.elf ls.elf wc.elf sh.elf hello.elf free.elf memtest.elf ping.elf ps.elf sleep.elf mkdir.elf rmdir.elf mv.elf vmstat.elf; do
     if ! printf '%s\n' "$listing" | awk -v name="$file" '
         $1 == name && $2 ~ /^\([0-9]+$/ && $3 == "bytes)" && NF == 3 { found = 1 }
         END { exit !found }
@@ -581,4 +626,4 @@ if ! printf '%s\n' "$post_shell_meminfo" | grep -Fxq 'aegis> halt'; then
     cat "$log" >&2
     exit 1
 fi
-echo "PASS: VirtIO-Balloon inflate/deflate and PMM accounting, VirtIO-Console batched output, VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence, directories and cwd, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
+echo "PASS: VirtIO-Balloon inflate/deflate and PMM accounting, VirtIO-Console batched output, EL0 vmstat.elf and SYS_BALLOON, VirtIO-Net ARP and ICMP, EL0 netinfo and ping.elf, AegisFS persistence, directories and cwd, higher-half SMP and PMM, VirtIO-RNG, EL0 argv and pipelines, kill, Ctrl-C, PID, sysinfo, mmap, mprotect, EL0 fault reclamation, ps.elf, sleep.elf, and background jobs"
