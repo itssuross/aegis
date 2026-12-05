@@ -1,18 +1,35 @@
-# Aegis v0.15.0
+# Aegis v1.0.0
+
+## Status (v1.0.0 — Complete & Archived)
+
+v1.0.0 completes Aegis's planned feature and documentation roadmap. The tagged release preserves the code and documentation as a read-only archival snapshot for study and reference.
+
+## Documentation & Project Files
+
+| File | Contents |
+| --- | --- |
+| [Architecture](docs/ARCHITECTURE.md) | Boot, memory management, scheduling, AegisFS, and VirtIO internals |
+| [System calls](docs/SYSCALLS.md) | The 36-call EL0 ABI, register convention, and data layouts |
+| [Building and testing](docs/BUILDING.md) | Stable Rust, the QEMU runner, and regression verification |
+| [Changelog](CHANGELOG.md) | Release history through v1.0.0 |
+| [MIT License](LICENSE) | Project license |
+| [Contributing](CONTRIBUTING.md) | Engineering conventions and verification |
+| [Security](SECURITY.md) | Isolation model and archival policy |
+| [Code of Conduct](CODE_OF_CONDUCT.md) | Contributor Covenant and contact |
 
 ## Overview & Design Constraints
 
 Aegis is a bare-metal ARM64 hobbyist kernel targeting `aarch64-unknown-none` on QEMU's `virt` machine. It runs across 4 Cortex-A72 SMP cores at `EL1`, exposes an interactive shell over the PL011 serial console, and executes concurrent, isolated `EL0` ELF64 user programs with per-process 4 KiB virtual address spaces.
 
-- **v0.15.0** adds SMP-safe VirtIO-Balloon and batched DMA VirtIO-Console. Use `balloon` and `vmstat` at `aegis>` to manage balloon pages and inspect the five paravirtualized devices. At `sh>`, `vmstat.elf` reads the same device availability and console and balloon counters through `SYS_VMSTAT` (229). Its `--balloon-test` option exercises `SYS_BALLOON` (230) with four 4 KiB pages.
+- SMP-safe VirtIO-Balloon and batched DMA VirtIO-Console complement VirtIO-Blk, VirtIO-RNG, and VirtIO-Net. Use `balloon` and `vmstat` at `aegis>` to manage balloon pages and inspect all five devices. At `sh>`, `vmstat.elf` reads device availability and console and balloon counters through `SYS_VMSTAT` (229). Its `--balloon-test` option exercises `SYS_BALLOON` (230) with four 4 KiB pages.
 - AegisFS supports hierarchical directories. Paths normalize `.` and `..`, and EL0 processes start at `/` or inherit their parent's working directory on spawn. Use `mkdir.elf`, `rmdir.elf`, `mv.elf`, `ls.elf [path]`, and the `sh.elf` built-ins `cd` and `pwd`.
 - EL0 programs use `SYS_CLOCK_GETTIME` (222) and `SYS_NANOSLEEP` (221) for nanosecond monotonic uptime and interruptible deadline sleeps. The scheduler uses 32 KiB kernel stacks. `sleep.elf` accepts positive durations in milliseconds or seconds.
 - `SYS_PROCINFO` (223) exposes active EL0 processes to `ps.elf`. In `sh.elf`, a trailing `&` starts a command or pipeline in the background. Use `jobs` to list active jobs and `wait [pid]` to wait for one or all jobs.
 - Aegis builds with stable Rust and enables FP/SIMD on every core. Thread context switches and exception trap frames preserve all 32 NEON registers (`q0`–`q31`) along with `FPCR` and `FPSR`.
-- `SYS_MMAP`, `SYS_MUNMAP`, and `SYS_MPROTECT` (220) manage dynamic `EL0` pages. Instruction and data aborts from `EL0` terminate the faulting process with SIGSEGV status `-139` and leave the kernel running. Process teardown reclaims remaining mappings, including those of faulting children. `memtest.elf` checks mapping, permission changes, and child fault recovery.
+- `SYS_MMAP` (212), `SYS_MUNMAP` (213), and `SYS_MPROTECT` (220) manage dynamic `EL0` pages. Instruction and data aborts from `EL0` terminate the faulting process with SIGSEGV status `-139` and leave the kernel running. Process teardown reclaims remaining mappings, including those of faulting children. `memtest.elf` checks mapping, permission changes, and child fault recovery.
 - The SMP-safe VirtIO-Net driver uses split RX and TX virtqueues and a zero-allocation Ethernet, ARP, IPv4, ICMP, and UDP stack. The kernel shell provides `netinfo` and `ping`. EL0 programs use `SYS_NETINFO` (216), `SYS_PING` (217), `SYS_UDP_SENDTO` (218), and `SYS_UDP_RECVFROM` (219). The `sh.elf` built-in `netinfo` reports the guest network configuration, and `ping.elf` sends ICMP echo requests.
 - `SYS_SYSINFO` supplies memory, CPU, and uptime telemetry to `free.elf`. The `sh.elf` built-in `pid` prints the caller's process ID via `SYS_GETPID`.
-- The kernel initializes `argc` and `argv` for EL0 programs and forwards arguments through `SYS_SPAWN`. `SYS_KILL` (210) supports SIGINT and SIGKILL, and Ctrl-C interrupts the foreground child while keeping the interactive shell alive. `SYS_READDIR` (211) enumerates active AegisFS entries.
+- The kernel initializes `argc` and `argv` for EL0 programs and forwards arguments through `SYS_SPAWN`. `SYS_KILL` (210) supports SIGINT and SIGKILL, and Ctrl-C interrupts the foreground child while keeping the interactive shell alive. `SYS_READDIR` (211) enumerates immediate children of the caller's working directory.
 - The EL0 shell runs standalone `echo.elf`, `cat.elf`, `ls.elf`, and `wc.elf` with pipelines and file redirection. Children inherit descriptors through table cloning with reference-counted pipe endpoints. `SYS_DUP2` (208) redirects descriptors, and `SYS_GETRANDOM` (209) provides SMP-safe VirtIO-RNG entropy to commands such as `rand`.
 - AegisFS (`AEGISFS1`) persists files on a writable 256 KiB VirtIO block image. The block driver serializes `VIRTIO_BLK_T_OUT` requests across cores. AegisFS stores file data in contiguous extents, grows them in eight-sector increments, and writes directory updates back to the disk.
 - The kernel links at `0xFFFF_FF80_4008_0000` in `TTBR1_EL1` and maps RAM and MMIO linearly with `PHYS_OFFSET = 0xFFFF_FF80_0000_0000`. Per-process `TTBR0_EL1` tables carry only lower-half `EL0` mappings with 16-bit ASIDs, saving the L2 frame previously needed for the kernel RAM identity map. Syscall buffer validation bounds-checks the start and end before probing each page with `AT S1E0R` or `AT S1E0W`.
@@ -95,6 +112,8 @@ Run `mem` or `meminfo` in the shell to inspect live heap bounds and 4 KiB physic
 
 ## `EL0` Syscall ABI (`SVC #0`)
 
+Aegis v1.0.0 implements 36 syscalls. Unassigned numbers return `-38` (`ENOSYS`). The [syscall reference](docs/SYSCALLS.md) includes the binary layouts and error codes.
+
 The AArch64 syscall convention uses `x8` for the syscall number, `x0`–`x4` for arguments, and `x0` for the return value or negative errno such as `-9` `EBADF`, `-14` `EFAULT`, or `-38` `ENOSYS`. The kernel returns `-EFAULT` if the buffer pointer or its saturated exclusive end reaches `0x0000_0080_0000_0000`. This rejects higher-half kernel addresses and arithmetic overflow before any translation probe. Under the active `TTBR0_EL1`, the kernel validates each spanned 4 KiB page with hardware `AT S1E0R` before reading it and `AT S1E0W` before writing it. Processes launched by the kernel shell start with `fd 0` for console input and `fd 1` and `fd 2` for console output. EL0 children receive a clone of their parent's descriptor table.
 
 At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `argv`. The 4 KiB stack page contains NUL-terminated UTF-8 strings and an 8-byte-aligned array of their pointers followed by a NULL pointer. The initial `SP_EL0` is 16-byte aligned. The argument limit is 16 entries and 1024 bytes total for strings, terminators, and pointers. A larger payload returns `-7` (`E2BIG`).
@@ -109,16 +128,16 @@ At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `
 | `200` | `SYS_SLEEP_MS` | `x0=ms` | Sleeps the calling thread for `ms` milliseconds on the 100 Hz timer. Returns `0`. |
 | `201` | `SYS_OPEN` | `x0=path_ptr`, `x1=path_len`, `x2=flags` | Opens an AegisFS file by its UTF-8 path. Returns a descriptor or negative errno. |
 | `202` | `SYS_PIPE` | `x0=pair_ptr` | Writes the read and write descriptors, in that order, to a user array of two `u32` values. Returns `0` or negative errno. |
-| `203` | `SYS_SPAWN` | `x0=path_ptr`, `x1=path_len`, `x2=argv_ptr`, `x3=argc` | Starts an ELF with inherited descriptors and working directory. If a bare executable name is absent from the working directory, the kernel tries the root directory. `argv_ptr` addresses `argc` pairs of `usize` values `(ptr, len)`. A zero `argv_ptr` or `argc` defaults to one argument containing the path. Returns the child PID or negative errno. |
+| `203` | `SYS_SPAWN` | `x0=path_ptr`, `x1=path_len`, `x2=argv_ptr`, `x3=argc` | Starts an ELF with inherited descriptors and working directory. The kernel can resolve a bare executable name from the root when the local executable is missing or the resolved path is too long. `argv_ptr` addresses `argc` pairs of `usize` values `(ptr, len)`. A zero `argv_ptr` or `argc` defaults to one argument containing the path. Returns the child PID or negative errno. |
 | `204` | `SYS_WAITPID` | `x0=pid` | Waits for the specified child process. Returns its signed exit status or negative errno. |
 | `205` | `SYS_UPTIME_MS` | — | Returns elapsed uptime in milliseconds. |
 | `206` | `SYS_UNLINK` | `x0=path_ptr`, `x1=path_len` | Removes an AegisFS file. Returns `0` or negative errno such as `-2` (`ENOENT`). |
-| `207` | `SYS_FSINFO` | `x0=stats_ptr` | Writes five `u32` counters for total, used, and free sectors, then active and maximum files. Returns `0` or negative errno. |
+| `207` | `SYS_FSINFO` | `x0=stats_ptr` | Writes five `u32` counters for total, used, and free sectors, then active and maximum directory entries. Active entries include both files and directories. Returns `0` or negative errno. |
 | `208` | `SYS_DUP2` | `x0=oldfd`, `x1=newfd` | Clones an open descriptor into `newfd`, closing the destination first when the descriptors differ. Returns `newfd` or `-9` (`EBADF`). |
 | `209` | `SYS_GETRANDOM` | `x0=buf_ptr`, `x1=len` | Writes up to 256 bytes of VirtIO-RNG entropy to the validated buffer. Returns the count or negative errno, including `-19` (`ENODEV`) when the device is unavailable. |
 | `210` | `SYS_KILL` | `x0=pid`, `x1=sig` | Signals an active EL0 process with SIGINT (`2`) or SIGKILL (`9`). Returns `0` on success or `-3` (`ESRCH`) for an inactive PID. The waiter receives `-128 - sig` after teardown. |
 | `211` | `SYS_READDIR` | `x0=index`, `x1=name_ptr`, `x2=name_cap`, `x3=size_out_ptr` | Enumerates immediate children of the current working directory. Writes the zero-based entry's basename bytes and its size as a `usize`. Returns the name length, `0` at the end, or negative errno such as `-34` (`ERANGE`) for insufficient name capacity. |
-| `212` | `SYS_MMAP` | `x0=addr_hint`, `x1=len`, `x2=prot` | Maps zeroed pages in `0x0100_0000..0x1000_0000`. A zero hint lets the kernel select the address. A nonzero hint must be page-aligned and within the range. Returns the mapped address or negative errno. |
+| `212` | `SYS_MMAP` | `x0=addr_hint`, `x1=len`, `x2=prot` | Maps zeroed pages in `0x0100_0000..0x1000_0000`. A nonzero hint must be page-aligned and within the range. The kernel uses it if the requested span fits and is free, otherwise it selects the first available span. Returns the mapped address or negative errno. |
 | `213` | `SYS_MUNMAP` | `x0=addr`, `x1=len` | Unmaps a fully mapped range starting at a page-aligned address. Releases backing frames and any empty page tables. Returns `0` or negative errno. |
 | `214` | `SYS_GETPID` | — | Returns the calling process ID or negative errno. |
 | `215` | `SYS_SYSINFO` | `x0=info_ptr` | Writes a 40-byte C-layout `SysInfo` containing five `u64` fields in order `uptime_ms`, `total_frames`, `free_frames`, `used_frames`, and `online_cpus`. Returns `0` or negative errno. |
@@ -136,7 +155,7 @@ At program entry, `x0` holds `argc` and `x1` holds the user virtual address of `
 | `227` | `SYS_CHDIR` | `x0=path_ptr`, `x1=path_len` | Sets the caller's working directory. Returns `0`, `-2` (`ENOENT`) for a missing target, `-20` (`ENOTDIR`) for a file, or another negative errno. |
 | `228` | `SYS_GETCWD` | `x0=buf_ptr`, `x1=cap` | Writes the working directory as an absolute path without a trailing NUL. Returns the byte count or `-34` (`ERANGE`) if the buffer is too small. |
 | `229` | `SYS_VMSTAT` | `x0=out_ptr` | Writes a 48-byte C-layout `VmStat` record to a validated writable buffer. Returns `0` or `-14` (`EFAULT`). |
-| `230` | `SYS_BALLOON` | `x0=op`, `x1=pages` | Operation `0` returns the current balloon size in pages. Operations `1` (inflate) and `2` (deflate) accept 1–256 pages and return the count changed. Returns `-19` (`ENODEV`) when the device is unavailable, `-22` (`EINVAL`) for an invalid operation or count or a failed deflation, or `-12` (`ENOMEM`) for a failed inflation. |
+| `230` | `SYS_BALLOON` | `x0=op`, `x1=pages` | Operation `0` returns the current balloon size in pages. Operations `1` (inflate) and `2` (deflate) accept 1–256 pages and return the count changed, which can be less than requested. Returns `-19` (`ENODEV`) when the device is unavailable, `-22` (`EINVAL`) for an invalid operation, invalid count, or deflate driver error, and `-12` (`ENOMEM`) for an inflate driver error. |
 
 `VmStat` contains five `u8` availability flags in block, RNG, network, console, and balloon order, followed by three padding bytes. It then holds four `u64` values for console TX bytes, TX batches, RX bytes, and inflated pages, followed by the host target in pages as a `u32` and four padding bytes.
 
@@ -146,7 +165,7 @@ IPv4 syscall arguments and UDP source metadata use the numeric `u32` value from 
 
 Open access modes are `O_RDONLY = 0`, `O_WRONLY = 1`, and `O_RDWR = 2`. Combine an access mode with `O_CREAT = 0x40` to create a missing file, `O_TRUNC = 0x200` to truncate a file opened for writing, or `O_APPEND = 0x400` to write at the current end of file. Successful file reads and writes advance the descriptor offset. Access violations return `-9` (`EBADF`).
 
-The memory syscalls require a nonzero length and round it up to a 4 KiB page boundary. `SYS_MMAP` and `SYS_MPROTECT` use `PROT_READ = 1`, `PROT_WRITE = 2`, and `PROT_EXEC = 4`, with `PROT_NONE = 0` blocking access. When an EL0 instruction or data abort occurs, the kernel closes the process's descriptors and releases its address space. `SYS_WAITPID` returns `-139` to the parent.
+The memory syscalls require a nonzero length and round it up to a 4 KiB page boundary. `SYS_MMAP` and `SYS_MPROTECT` use `PROT_READ = 1`, `PROT_WRITE = 2`, and `PROT_EXEC = 4`, with `PROT_NONE = 0` blocking access. The ELF loader enforces W^X on loaded pages. Dynamic mappings allow write and execute permissions to be set independently. When an EL0 instruction or data abort occurs, the kernel closes the process's descriptors and releases its address space. `SYS_WAITPID` returns `-139` to the parent.
 
 ## Prerequisites & Quickstart
 
@@ -161,6 +180,12 @@ cargo run
 `cargo run` compiles `hello.elf`, `sh.elf`, `wc.elf`, `echo.elf`, `cat.elf`, `ls.elf`, `free.elf`, `memtest.elf`, `ping.elf`, `ps.elf`, `sleep.elf`, `mkdir.elf`, `rmdir.elf`, `mv.elf`, and `vmstat.elf` at `0x0040_0000` and packs them with `motd.txt` and `readme.txt` into a 256 KiB AegisFS `disk.img` when missing or stale. The runner boots QEMU `virt` with four Cortex-A72 CPUs, 128 MiB of RAM, VirtIO-Blk, VirtIO-RNG, VirtIO-Net with user-mode networking, VirtIO-Balloon, and VirtIO-Console. File changes persist across boots that reuse the same disk image. At `aegis>`, enter `exec sh.elf` to open the `sh>` userspace prompt. Use `exit` to return to `aegis>` and `halt` to power off the guest.
 
 Build an optimized image with `cargo build --release`. The ELF binary is written to `target/aarch64-unknown-none/release/aegis`.
+
+To boot the prebuilt kernel, place `aegis-v1.0.0-aarch64.elf` in the root of the v1.0.0 checkout and run the command below. The runner uses the same Rust target to build the userspace programs when it generates `disk.img`. [v1.0.0 release](https://github.com/itssuross/aegis/releases/tag/v1.0.0)
+
+```sh
+./scripts/run-qemu.sh ./aegis-v1.0.0-aarch64.elf
+```
 
 With an existing AegisFS `disk.img`, boot the optimized image directly with QEMU.
 
@@ -177,7 +202,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m 128M \
   -kernel target/aarch64-unknown-none/release/aegis
 ```
 
-The QEMU regression suite builds both profiles and checks v0.15.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. The directory tests use `mkdir.elf`, `cd`, `pwd`, `mv.elf`, path-aware `ls.elf`, and `rmdir.elf`, with relative file I/O inside a subdirectory. The suite checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also verifies `pid`, `free.elf`, `memtest.elf` fault recovery, `ps.elf`, and foreground and background `sleep.elf` runs.
+The QEMU regression suite builds both profiles and checks v1.0.0 `info` output, higher-half telemetry, SMP bring-up, concurrent `exec-stress 4`, AegisFS persistence, entropy, and VirtIO-Net initialization. It exercises argv forwarding, pipelines, redirection, invalid-PID handling, and foreground Ctrl-C. The directory tests use `mkdir.elf`, `cd`, `pwd`, `mv.elf`, path-aware `ls.elf`, and `rmdir.elf`, with relative file I/O inside a subdirectory. The suite checks networking from both shells, including `netinfo` and two gateway replies with 0% loss from `ping.elf 10.0.2.2 2` at `sh>`. It also verifies `pid`, `free.elf`, `memtest.elf` fault recovery, `ps.elf`, and foreground and background `sleep.elf` runs.
 
 The suite checks the VirtIO-Console boot banner and TX counters, runs an eight-page balloon cycle from `aegis>`, and exercises `vmstat.elf` and its four-page `--balloon-test` from `sh>`. After the EL0 shell exits, it checks that `meminfo` reports zero used PMM frames before halt. On Apple Silicon macOS with 16 KiB host pages, the suite allows QEMU's specific balloon backing-page notice and treats other QEMU and kernel warnings as failures.
 
