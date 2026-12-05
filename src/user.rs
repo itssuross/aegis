@@ -40,6 +40,11 @@ pub(crate) const MAX_ARG_PAYLOAD: usize = 1024;
 const SIGINT: usize = 2;
 const SIGKILL: usize = 9;
 const SIGSEGV: usize = 11;
+const ROOT_CWD: [u8; 48] = {
+    let mut cwd = [0; 48];
+    cwd[0] = b'/';
+    cwd
+};
 
 const ENOENT: i64 = -2;
 const ESRCH: i64 = -3;
@@ -50,12 +55,17 @@ const ENOEXEC: i64 = -8;
 const ECHILD: i64 = -10;
 const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
+const EEXIST: i64 = -17;
 const ENODEV: i64 = -19;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EMFILE: i64 = -24;
 const ENOSPC: i64 = -28;
 const ERANGE: i64 = -34;
+const ENAMETOOLONG: i64 = -36;
+const ENOTEMPTY: i64 = -39;
 const ETIMEDOUT: i64 = -110;
 
 const _: () = assert!(USER_STACK_GUARD + PAGE_SIZE == USER_STACK_BASE);
@@ -245,6 +255,8 @@ impl Drop for UserAddressSpace {
 struct Process {
     pid: usize,
     parent_pid: Option<usize>,
+    cwd: [u8; 48],
+    cwd_len: usize,
     executable_name: [u8; PROC_NAME_SIZE],
     tid: Option<usize>,
     asid: u16,
@@ -937,7 +949,7 @@ fn spawn_process(
             return Err("user: process table full");
         };
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        let (fds, foreground_root) = if let Some(parent_pid) = parent_pid {
+        let (fds, foreground_root, cwd, cwd_len) = if let Some(parent_pid) = parent_pid {
             let parent = table
                 .active(parent_pid)
                 .ok_or("user: parent descriptor table unavailable")?;
@@ -945,11 +957,18 @@ fn spawn_process(
                 .fds
                 .as_ref()
                 .ok_or("user: parent descriptor table unavailable")?;
-            (Box::new(fds.clone_table()), parent.foreground_root)
+            (
+                Box::new(fds.clone_table()),
+                parent.foreground_root,
+                parent.cwd,
+                parent.cwd_len,
+            )
         } else {
             (
                 Box::new(FdTable::new_stdio()),
                 (!matches!(launch, Launch::Background)).then_some(pid),
+                ROOT_CWD,
+                1,
             )
         };
         let asid = alloc_asid(&table.procs);
@@ -958,6 +977,8 @@ fn spawn_process(
         table.procs[slot_idx] = Some(Process {
             pid,
             parent_pid,
+            cwd,
+            cwd_len,
             executable_name,
             tid: None,
             asid,
@@ -1103,18 +1124,12 @@ fn spawn_file(
     parent_pid: Option<usize>,
     args: Option<&[&str]>,
 ) -> Result<usize, &'static str> {
-    if let Some(args) = args {
-        validate_args(args)?;
-    }
+    let default_args = [filename];
+    let args = args.unwrap_or(&default_args);
+    validate_args(args)?;
     let bytes = crate::fs::read_file(filename)?;
     ensure_reaper_started()?;
-    spawn_process(
-        &bytes,
-        Some(filename),
-        parent_pid,
-        args.unwrap_or(&[filename]),
-        Launch::Background,
-    )
+    spawn_process(&bytes, Some(filename), parent_pid, args, Launch::Background)
 }
 
 fn with_current_fds<T>(op: impl FnOnce(&mut FdTable) -> Result<T, i64>) -> Result<T, i64> {
@@ -1275,7 +1290,10 @@ pub fn sys_procinfo(index: usize, out: &mut ProcInfo) -> i64 {
                 return 0;
             };
             let name = proc.executable_name;
-            let name_len = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+            let name_len = name
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(name.len());
             let pages = proc
                 .addr_space
                 .as_ref()
@@ -1463,9 +1481,43 @@ fn file_errno(error: &str) -> i64 {
     match error {
         "fs: file not found" => ENOENT,
         "fs: file too large for available memory" => ENOMEM,
-        "fs: invalid filename" => EINVAL,
+        "fs: invalid filename" | "fs: cannot move directory into itself" => EINVAL,
+        "fs: entry already exists" => EEXIST,
+        "fs: not a directory" => ENOTDIR,
+        "fs: is a directory" => EISDIR,
+        "fs: path too long" => ENAMETOOLONG,
+        "fs: directory not empty" => ENOTEMPTY,
         "fs: directory full" | "fs: no contiguous space" | "fs: file too large" => ENOSPC,
         _ => EIO,
+    }
+}
+
+fn current_cwd() -> Result<([u8; 48], usize), i64> {
+    let tid = crate::scheduler::current_tid();
+    PROCESSES
+        .lock()
+        .by_tid(tid)
+        .map(|proc| (proc.cwd, proc.cwd_len))
+        .ok_or(ESRCH)
+}
+
+fn resolve_path(cwd: &str, path: &str, out: &mut [u8; 48]) -> Result<usize, i64> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    crate::fs::normalize_path(cwd, path, out).map_err(file_errno)
+}
+
+fn with_canonical_path(path: &str, op: impl FnOnce(&str) -> i64) -> i64 {
+    let (cwd, cwd_len) = match current_cwd() {
+        Ok(cwd) => cwd,
+        Err(errno) => return errno,
+    };
+    let cwd = core::str::from_utf8(&cwd[..cwd_len]).unwrap();
+    let mut name = [0; FILE_NAME_SIZE];
+    match resolve_path(cwd, path, &mut name) {
+        Ok(len) => op(core::str::from_utf8(&name[..len]).unwrap()),
+        Err(errno) => errno,
     }
 }
 
@@ -1490,19 +1542,15 @@ pub fn sys_open(path: &str, flags: u32) -> i64 {
         if !fds.has_capacity(1) {
             return Err(EMFILE);
         }
-        let path = path.strip_prefix("./").unwrap_or(path);
-        if !create && !truncate {
-            crate::fs::find(path).ok_or(ENOENT)?;
-        } else if create && truncate {
-            crate::fs::write_file(path, &[]).map_err(file_errno)?;
-        } else {
-            crate::fs::open_file(path, create, truncate).map_err(file_errno)?;
-        }
+        let (cwd, cwd_len) = current_cwd()?;
+        let cwd = core::str::from_utf8(&cwd[..cwd_len]).unwrap();
         let mut name = [0; FILE_NAME_SIZE];
-        name[..path.len()].copy_from_slice(path.as_bytes());
+        let name_len = resolve_path(cwd, path, &mut name)?;
+        let path = core::str::from_utf8(&name[..name_len]).unwrap();
+        crate::fs::open_file(path, create, truncate).map_err(file_errno)?;
         fds.alloc(FdKind::AegisFile {
             name,
-            name_len: path.len(),
+            name_len,
             readable,
             writable,
             append: flags & O_APPEND != 0,
@@ -1514,21 +1562,77 @@ pub fn sys_open(path: &str, flags: u32) -> i64 {
 }
 
 pub fn sys_unlink(path: &str) -> i64 {
-    let path = path.strip_prefix("./").unwrap_or(path);
-    crate::fs::remove_file(path).map_or_else(file_errno, |()| 0)
+    with_canonical_path(path, |path| {
+        crate::fs::remove_file(path).map_or_else(file_errno, |()| 0)
+    })
+}
+
+pub fn sys_mkdir(path: &str) -> i64 {
+    with_canonical_path(path, |path| {
+        crate::fs::mkdir(path).map_or_else(file_errno, |()| 0)
+    })
+}
+
+pub fn sys_rmdir(path: &str) -> i64 {
+    with_canonical_path(path, |path| {
+        crate::fs::rmdir(path).map_or_else(file_errno, |()| 0)
+    })
+}
+
+pub fn sys_rename(old_path: &str, new_path: &str) -> i64 {
+    with_canonical_path(old_path, |old_path| {
+        with_canonical_path(new_path, |new_path| {
+            crate::fs::rename(old_path, new_path).map_or_else(file_errno, |()| 0)
+        })
+    })
+}
+
+pub fn sys_chdir(path: &str) -> i64 {
+    with_canonical_path(path, |path| {
+        if !crate::fs::is_dir(path) {
+            return if crate::fs::exists(path) {
+                ENOTDIR
+            } else {
+                ENOENT
+            };
+        }
+        let tid = crate::scheduler::current_tid();
+        let mut table = PROCESSES.lock();
+        let Some(proc) = table.by_tid(tid) else {
+            return ESRCH;
+        };
+        proc.cwd = ROOT_CWD;
+        proc.cwd_len = path.len() + 1;
+        proc.cwd[1..proc.cwd_len].copy_from_slice(path.as_bytes());
+        0
+    })
+}
+
+pub fn sys_getcwd(dst: &mut [u8]) -> i64 {
+    let (cwd, len) = match current_cwd() {
+        Ok(cwd) => cwd,
+        Err(errno) => return errno,
+    };
+    let Some(dst) = dst.get_mut(..len) else {
+        return ERANGE;
+    };
+    dst.copy_from_slice(&cwd[..len]);
+    len as i64
 }
 
 pub fn sys_readdir(index: usize, name_dst: &mut [u8], size_out: &mut usize) -> i64 {
-    let mut name = [0; FILE_NAME_SIZE];
-    let Some((len, size)) = crate::fs::entry_at(index, &mut name) else {
-        return 0;
-    };
-    let Some(dst) = name_dst.get_mut(..len) else {
-        return ERANGE;
-    };
-    dst.copy_from_slice(&name[..len]);
-    *size_out = size;
-    len as i64
+    with_canonical_path(".", |dir| {
+        let mut name = [0; FILE_NAME_SIZE];
+        let Some((len, size, _)) = crate::fs::entry_in_dir(dir, index, &mut name) else {
+            return 0;
+        };
+        let Some(dst) = name_dst.get_mut(..len) else {
+            return ERANGE;
+        };
+        dst.copy_from_slice(&name[..len]);
+        *size_out = size;
+        len as i64
+    })
 }
 
 pub fn sys_close(fd: usize) -> i64 {
@@ -1573,10 +1677,31 @@ pub fn sys_spawn_with_args(path: &str, args: &[&str]) -> i64 {
 
 fn spawn_for_current_process(path: &str, args: Option<&[&str]>) -> i64 {
     let tid = crate::scheduler::current_tid();
-    let Some(parent_pid) = PROCESSES.lock().by_tid(tid).map(|proc| proc.pid) else {
+    let Some((parent_pid, cwd, cwd_len)) = PROCESSES
+        .lock()
+        .by_tid(tid)
+        .map(|proc| (proc.pid, proc.cwd, proc.cwd_len))
+    else {
         return ESRCH;
     };
-    match spawn_file(path, Some(parent_pid), args) {
+    let cwd = core::str::from_utf8(&cwd[..cwd_len]).unwrap();
+    let default_args = [path];
+    let args = Some(args.unwrap_or(&default_args));
+    let mut name = [0; FILE_NAME_SIZE];
+    let fallback = cwd != "/" && !path.contains('/') && !matches!(path, "" | "." | "..");
+    let result = match resolve_path(cwd, path, &mut name) {
+        Ok(0) => return EISDIR,
+        Ok(len) => {
+            let name = core::str::from_utf8(&name[..len]).unwrap();
+            match spawn_file(name, Some(parent_pid), args) {
+                Err("fs: file not found") if fallback => spawn_file(path, Some(parent_pid), args),
+                result => result,
+            }
+        }
+        Err(ENAMETOOLONG) if fallback => spawn_file(path, Some(parent_pid), args),
+        Err(errno) => return errno,
+    };
+    match result {
         Ok(pid) => pid as i64,
         Err("user: arguments too large") => E2BIG,
         Err("user: argument contains NUL") => EINVAL,
